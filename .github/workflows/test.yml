@@ -17,7 +17,21 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npx playwright install --with-deps chromium
-      - run: npm run test:browser
+      - name: Browser end-to-end test
+        run: |
+          set +e
+          npm run test:browser > browser-test.log 2>&1
+          result=$?
+          cat browser-test.log
+          if [ "$result" -ne 0 ]; then
+            node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const log = readFileSync('browser-test.log', 'utf8').slice(-12000);
+          const escaped = log.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+          console.log(`::error file=tests/browser.e2e.ts,title=Browser test failure::${escaped}`);
+          JS
+          fi
+          exit "$result"
       - run: cp .env.example .env
       - run: docker compose config --quiet
       - run: docker build -t openscout:ci .
