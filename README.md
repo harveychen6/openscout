@@ -31,9 +31,9 @@
 cp .env.example .env
 chmod 600 .env
 mkdir -p data
-# 容器使用 node 用户（UID/GID 1000）；确保 data 及已有数据库归该用户可读写。
-# 按宿主机权限执行；已有数据请先按下文备份。
-sudo chown -R 1000:1000 data
+# 以下权限设置只用于首次安装的空目录。已有数据库必须先按“从 v0.1 升级”操作，不能提前 chown。
+# 容器使用 node 用户（UID/GID 1000）。
+sudo chown 1000:1000 data
 sudo chmod 700 data
 
 docker compose build
@@ -117,19 +117,56 @@ ls data/report-*.md
 
 失败与部分失败时 CLI 返回非零退出码；报告中也注明失败，不能把“生成文件”当成采集成功。上游响应正文、Token、原始异常不保存到页面或日志；运行状态保留计数和安全提示，排查时检查域名放行、配额、凭据与数据目录权限。同日重扫会更新同日快照和 `report-YYYY-MM-DD.md`；历史运行的报告链接因此指向当天最新版本，而运行计数独立保留。
 
-扫描锁覆盖 SQLite 文件共享的 CLI 与 Web 进程，不覆盖不同数据目录。异常退出的锁最长两分钟后可回收。不要让多个不同时钟的宿主机共享 SQLite 文件，也不要把 SQLite 放在网络文件系统。手动关停会取消在途请求并记录中断。
+扫描锁覆盖 SQLite 文件共享的 CLI 与 Web 进程，不覆盖不同数据目录。心跳写入异常会中止在途请求，不会从计时器抛出未捕获异常；数据库故障不会被记为 LLM 请求失败。若结束状态也无法写入，运行会暂留 `running`；数据库恢复且最后一次持久化心跳超过两分钟后，启动、扫描触发或状态页访问会将其回收为 `interrupted`。未过期的租约不会被容器重启立即抢占，过期旧进程也不能复活心跳、覆盖新状态或继续发布结果。不要让多个不同时钟的宿主机共享 SQLite 文件，也不要把 SQLite 放在网络文件系统。手动关停会取消在途请求并记录中断。扫描批量写入仓库和快照使用同一事务；AI 保存失败会使扫描失败并保留此前成功的分析。结束状态写入被拒绝时不会覆盖已有的当日报告；SQLite 事务与文件系统无法在机器断电时提供跨资源原子性，因此硬中断后应以运行记录和数据库完整性检查为准，遗留 `.tmp` 文件不是已完成报告。
 
 ## 从 v0.1 升级 / 备份
 
-先停止旧定时任务和所有写数据库的进程，备份整个 `data/`（包括存在时的 `openscout.db-wal`、`openscout.db-shm` 和报告），再构建和启动新版。不要在复制过程中继续扫描。
+升级按 **停止全部写入 → 完整备份并验证 → 更改所有权 → 非 root 迁移并验证 → 按需启动** 的顺序执行。v0.1 可能留下 root 所有的 0600 数据库、WAL / SHM 和 0700 目录；不能先 `chown` 再备份，也不能只复制主 `.db` 而漏掉尚未 checkpoint 的 WAL。不要通过删除数据库、重建空目录或 `chmod 777` 解决权限错误。
+
+1. 暂停 cron / systemd 等定时任务，停止全部 Web、一次性 CLI 和手动扫描进程，确认没有任何写入者。`docker compose down` 不能代替检查独立运行的 CLI 容器。`--offline` 是对已停写的显式声明，工具不会替你停止外部任务。
+2. 保留原 `.env`，构建新镜像；构建不会访问数据卷。不要此时运行 `up` 或扫描。
+3. 运行离线准备工具。它先复制整个目录（包括 WAL、SHM、Markdown 和其他普通文件），验证所有文件 SHA-256、SQLite 完整性及三张旧表的行数 / 内容摘要，然后才把**原数据目录**交给 UID/GID 1000。符号链接、不可读文件、源文件变化或备份失败都会拒绝交接。备份目录在数据目录之外，由 root 保护，工具不会迁移源库。
 
 ```bash
-# 在旧服务目录执行；旧任务若由 cron 管理，还需先暂停对应 cron。
 docker compose down
-cp -a data "data.backup-$(date +%Y%m%d-%H%M%S)"
+# 确认 cron、独立 CLI 等所有写入者也已停止。
+docker compose build
+mkdir -p backups
+docker compose run --rm --no-deps --user 0 \
+  --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \
+  -v "$PWD/backups:/app/backups" --entrypoint node openscout \
+  --import tsx scripts/prepare-upgrade.ts --offline
+# 只有输出“旧数据已完整备份并校验；所有权已交给 UID/GID 1000”才继续。
+# 保存输出中的备份路径、三张旧表的行数和 SHA-256 摘要。
 ```
 
-新版复用 `data/openscout.db`，只新增 `topics`、`scan_runs`、`sessions` 表与扫描锁索引，保留原有 `repositories`、`snapshots`、`analyses` 和 Markdown。v0.1 没有运行记录，旧扫描不会被追溯伪造为成功运行。不要把测试生成的 fixture 数据当成真实候选。
+准备命令显式添加 `CHOWN`、`FOWNER`、`DAC_OVERRIDE`，用于读取旧权限目录及交接所有权；这是一次性维护进程的权限，Web 服务仍保留 `cap_drop: ALL` 和非 root 用户。不能仅加 `--user 0`，因为 Compose 默认已移除这些能力。
+
+备份位于 `backups/v0.1-<时间>-<UUID>/data/`，旁边的 `manifest.json` 保存原文件权限、所有权、大小、SHA-256 与三张旧表摘要。校验 SQLite 时使用一次性副本，避免污染原始备份的 SHM。仅有目录而没有已完成的 `manifest.json` 不算验证成功的备份。工具若在权限交接中失败，应保留备份、排除权限问题后重试，不能直接启动服务。
+
+4. 使用镜像默认的非 root 用户单独迁移，比较输出的三张旧表行数和 SHA-256 与离线准备工具输出，必须一致。命令拒绝以 root 运行或为缺失的旧库创建空数据库。
+
+```bash
+docker compose run --rm --no-deps --entrypoint node openscout \
+  --import tsx scripts/migrate.ts
+# 必须退出码为 0，且旧数据摘要一致。此命令不启动 Web，也不请求 GitHub / LLM。
+```
+
+首次检测到 v0.1 schema 时，迁移还会先在 `data/backups/v0.1-<UUID>.db` 创建一份包含已提交 WAL 内容的 SQLite 一致性备份，并验证三张旧表摘要；失败时拒绝执行 DDL。新增表和索引在单个 SQLite 事务中创建，失败整体回滚。后续正常启动不会反复创建迁移备份。
+
+5. 迁移验证通过后，按前文生成并配置管理密码哈希。需要启动自己的开发 / 测试实例时，再执行 `docker compose up -d` 并经 SSH 隧道登录。这里只提供操作说明，不自动部署生产服务器。
+
+新版保留原 `repositories`、`snapshots`、`analyses` 和 Markdown，只新增 `topics`、`scan_runs`、`sessions` 与索引。v0.1 没有运行记录，旧扫描不会被追溯伪造为成功运行。恢复时先停写，保留故障目录，将完整验证备份复制到独立恢复目录并核查摘要；不要覆盖或删除唯一的旧数据与备份。不要把测试生成的 fixture 数据当成真实候选。
+
+### 容器升级与中断测试
+
+```bash
+docker build -t openscout:v0.2-review .
+npm run test:containers
+# 测试其他镜像：OPENSCOUT_TEST_IMAGE=openscout:ci npm run test:containers
+```
+
+此测试使用独立 Docker 命名卷，模拟 root 的 0700 目录 / 0600 数据文件、已提交 WAL 与未提交事务，验证备份失败不改权限、非 root 权限交接、迁移前后全部旧行与报告不变。扫描容器实际接收 SIGKILL / SIGTERM；重启检查未提交写入回滚、有效租约不被抢占、过期状态回收以及新扫描可继续。为避免 CI 等待两分钟，**实际杀死容器后**将心跳时间调旧再测试过期恢复。容器和命名卷在结束时清理；测试不挂载真实 `data/`。GitHub Actions 同时执行单元测试、浏览器测试、镜像构建及上述容器测试。
 
 选题笔记、密码哈希和 API key 都应按私有信息保护。不要提交 `.env`、`data/` 或带凭据的日志。此版本为单管理员工作台，不含多用户权限或互联网公开注册。重置密码时先停止后台，更新哈希，并清空 SQLite `sessions` 表以撤销已有会话，然后重启。
 

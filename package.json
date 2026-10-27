@@ -9,7 +9,8 @@
     "start": "tsx src/server.ts",
     "password": "tsx scripts/password.ts",
     "typecheck": "tsc --noEmit",
-    "test:browser": "node --import tsx --test tests/browser.e2e.ts"
+    "test:browser": "node --import tsx --test tests/browser.e2e.ts",
+    "test:containers": "node --import tsx --test tests/container.integration.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1",

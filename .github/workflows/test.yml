@@ -20,3 +20,7 @@ jobs:
       - run: npm run test:browser
       - run: cp .env.example .env
       - run: docker compose config --quiet
+      - run: docker build -t openscout:ci .
+      - run: npm run test:containers
+        env:
+          OPENSCOUT_TEST_IMAGE: openscout:ci
