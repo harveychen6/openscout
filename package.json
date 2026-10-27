@@ -1,0 +1,1 @@
+{"name":"openscout","version":"0.1.0","private":true,"type":"module","scripts":{"scan":"tsx src/index.ts","test":"node --import tsx --test tests/*.test.ts"},"dependencies":{"better-sqlite3":"^11.8.1","dotenv":"^16.4.7","zod":"^3.24.2"},"devDependencies":{"@types/better-sqlite3":"^7.6.12","@types/node":"^22.13.0","tsx":"^4.19.3","typescript":"^5.7.3"}}
