@@ -1,7 +1,26 @@
 services:
   openscout:
     build: .
+    init: true
     env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      DASHBOARD_HOST: 0.0.0.0
+      # This permits the container listener; the host port MUST stay on loopback.
+      DASHBOARD_CONTAINER_LOOPBACK: '1'
+    ports:
+      - '127.0.0.1:3000:3000'
     volumes:
       - ./data:/app/data
-    restart: 'no'
+    restart: unless-stopped
+    stop_grace_period: 35s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/login',{redirect:'manual'}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

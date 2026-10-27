@@ -1,0 +1,12 @@
+.git
+node_modules
+.env
+.env.*
+!.env.example
+data
+coverage
+*.db
+*.db-wal
+*.db-shm
+*.log
+tests

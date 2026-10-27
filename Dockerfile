@@ -1,25 +1,20 @@
-FROM node:22-bookworm-slim
-
+# syntax=docker/dockerfile:1
+FROM node:22.22.2-bookworm AS dependencies
 WORKDIR /app
+COPY package.json package-lock.json ./
+# Optional CA secret supports corporate/cloud HTTPS proxies without disabling TLS.
+RUN --mount=type=secret,id=npm_ca \
+    if [ -f /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi; \
+    npm ci --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 --foreground-scripts
 
-# 使用腾讯云 Debian 镜像源
-RUN sed -i \
-    's|http://deb.debian.org/debian|http://mirrors.cloud.tencent.com/debian|g; s|http://deb.debian.org/debian-security|http://mirrors.cloud.tencent.com/debian-security|g' \
-    /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-       python3 \
-       make \
-       g++ \
-       ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY package*.json ./
-
-RUN npm install
-
+FROM node:22.22.2-bookworm-slim
+WORKDIR /app
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
-
+COPY scripts ./scripts
+RUN chmod -R a+rX /app && mkdir -p /app/data && chown node:node /app/data
+USER node
 ENV DATA_DIR=/app/data
-
-CMD ["npm", "run", "scan"]
+EXPOSE 3000
+CMD ["node", "--import", "tsx", "src/server.ts"]
