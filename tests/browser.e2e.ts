@@ -25,17 +25,19 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     await page.getByLabel('管理密码').fill(password);
     await Promise.all([page.waitForURL(base + '/'), page.getByRole('button', { name: '登录', exact: true }).click()]);
     assert.match(await page.locator('main').innerText(), /\+30/);
-    await page.getByRole('link', { name: repository.full_name, exact: true }).click();
+    await Promise.all([page.waitForURL(base + '/projects/' + repository.full_name), page.getByRole('link', { name: repository.full_name, exact: true }).click()]);
+    await page.getByRole('heading', { name: 'Star 历史', exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Star 历史', exact: true }).count(), 1);
     await page.getByLabel('选题状态').selectOption('selected');
     await page.getByLabel('计划售价').fill('79');
     await page.getByLabel('中文教程供给调研').fill('人工搜索记录，仍需验证');
     await page.getByLabel('部署门槛与验证记录').fill('需要 GPU 和 Docker，待复现');
-    await page.getByRole('button', { name: '保存选题' }).click();
+    await Promise.all([page.waitForURL(base + '/projects/' + repository.full_name + '?saved=1'), page.getByRole('button', { name: '保存选题' }).click()]);
     assert.equal(await page.getByRole('status').innerText(), '选题已保存。');
-    await page.getByRole('link', { name: '付费教程选题', exact: true }).click();
+    await Promise.all([page.waitForURL(base + '/topics'), page.getByRole('link', { name: '付费教程选题', exact: true }).click()]);
+    await page.getByRole('heading', { name: '付费教程选题', exact: true }).waitFor();
     assert.match(await page.locator('main').innerText(), /¥79/);
-    await page.getByRole('link', { name: '扫描状态', exact: true }).click();
+    await Promise.all([page.waitForURL(base + '/runs'), page.getByRole('link', { name: '扫描状态', exact: true }).click()]);
     await page.getByRole('button', { name: '运行一次扫描' }).click();
     for (let i = 0; i < 50; i++) {
       await page.reload();
@@ -49,7 +51,7 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(base + '/projects/' + repository.full_name);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-    await page.getByRole('button', { name: '退出登录' }).click();
+    await Promise.all([page.waitForURL(base + '/login'), page.getByRole('button', { name: '退出登录' }).click()]);
     assert.equal(new URL(page.url()).pathname, '/login');
     assert.deepEqual(errors, []);
   } finally { await browser?.close(); await app.stop(); f.close(); }
