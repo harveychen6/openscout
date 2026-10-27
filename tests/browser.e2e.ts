@@ -38,7 +38,13 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     await page.getByRole('heading', { name: '付费教程选题', exact: true }).waitFor();
     assert.match(await page.locator('main').innerText(), /¥79/);
     await Promise.all([page.waitForURL(base + '/runs'), page.getByRole('link', { name: '扫描状态', exact: true }).click()]);
-    await page.getByRole('button', { name: '运行一次扫描' }).click();
+    // POST /scans redirects back to the current /runs URL. waitForURL alone would
+    // resolve immediately on the old document, before Chromium attaches the new one.
+    await Promise.all([
+      page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame() && frame.url() === base + '/runs' }),
+      page.getByRole('button', { name: '运行一次扫描' }).click(),
+    ]);
+    await page.waitForLoadState('load');
     for (let i = 0; i < 50; i++) {
       await page.reload();
       if ((await page.locator('main').innerText()).includes('成功')) break;
