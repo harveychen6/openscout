@@ -1,40 +1,181 @@
-# OpenScout v0.1 — GitHub 商业机会雷达
+# OpenScout v0.2 — GitHub 中文付费教程选题工作台
 
-**状态**：可运行的采集 + SQLite + 可选 LLM 初筛 + Markdown 报告；不包含 Web UI、中文供给验证、真实 Star 增长排名或商业评分。每日 Star 快照用于未来计算真实增量。
+面向 39–99 元中文部署教程的选题流程：发现近期受关注的 GitHub 工具，记录中文教程供给与部署门槛的人工调研，再决定是否制作教程。提供私有 Web Dashboard，保留 v0.1 的 GitHub REST 采集、可选 AI 初筛、SQLite 和每日 Markdown 报告。
 
-## 快速启动（Docker）
+## 四个工作区
+
+- **今日雷达**：按上海日期展示当天实际采集的快照，可选择历史日期。优先按昨日到今日的 Star 差值排序，其次为总 Star；只有连续两天都有快照时才显示增量，缺失数据不会被当成零。每日重扫更新当天快照，不代表实时趋势。
+- **项目详情与 Star 历史**：仓库描述、GitHub 链接、按真实日期绘制的 Star 曲线和明细，以及历史 AI 初筛。不会补造缺失日的 Star。
+- **付费教程选题**：待调研 → 调研中 → 已选题 → 制作中 → 已发布，也可放弃；允许人工切换状态。保存 39–99 元整数售价、中文教程调研、部署验证记录和备注；选题列表支持状态筛选。这里管理选题，不含支付或内容售卖。
+- **扫描运行状态**：手动触发一次扫描，查看最近 50 次 Web / CLI 运行的开始结束时间、候选数、AI 数、失败次数和报告下载。运行中手动刷新。跨进程共享扫描锁，避免 Web 与定时 CLI 同时扫描；心跳超过两分钟的遗留运行标记中断。
+
+中文教程稀缺、部署门槛、许可证和付费需求都需要人工举证。AI 只分析仓库元数据，不会自动证明这些条件；“有记录”只表示填了调研内容，不表示结论已核实。
+
+## 安全访问与登录
+
+默认只经 SSH 隧道访问，不开放无 HTTPS 的公网后台。
+
+- 原生运行监听 `127.0.0.1:3000`；Compose 只发布 `127.0.0.1:3000:3000`。不要改成 `3000:3000` 或 `0.0.0.0:3000:3000`。
+- 必须配置 `DASHBOARD_PASSWORD_HASH`，不提供默认密码；缺失或格式错误时拒绝启动。使用 scrypt 哈希，明文密码不写入配置。建议使用密码管理器生成强密码。
+- 会话有效期 12 小时，Cookie 为 HttpOnly、SameSite=Strict；数据库只存会话令牌的 SHA-256 摘要。退出会撤销当前会话。
+- 写操作验证 Origin 与 CSRF 令牌，拒绝不可信 Host，外部内容转义并使用 CSP；每个来源 IP 在 15 分钟内最多允许 5 次失败登录。SSH 隧道下使用者共享来源 IP；限流为进程内状态，重启会重置。
+- 不信任 `X-Forwarded-*`。默认访问地址必须为 `localhost`、`127.0.0.1` 或 `[::1]`，不支持直接用服务器 IP 访问 HTTP。
+- 若自行配置 HTTPS 反向代理，设置 `DASHBOARD_ORIGIN=https://scout.example.com`，要求精确 Host / Origin 并启用 Secure Cookie。此设置不会替你配置 TLS；后端端口仍应只在回环或受控私网可达，禁止直接暴露。
+- `DASHBOARD_CONTAINER_LOOPBACK=1` 仅允许容器内监听所有接口，安全边界是宿主机的回环端口映射，不是 TLS 替代品。
+
+## 快速启动（Docker Compose）
+
+需要 Docker Compose v2、SSH 和本地 Bash。此步骤只启动你自己环境中的服务；仓库不含生产部署或自动发布操作。以下复制 `.env` 的命令仅用于首次安装；已有配置请保留，按 `.env.example` 补齐新变量。
 
 ```bash
 cp .env.example .env
-# 编辑 .env，填写 GITHUB_TOKEN（建议）；需要 AI 分析时填写 LLM_API_KEY 和 LLM_MODEL
+chmod 600 .env
 mkdir -p data
+# 以下权限设置只用于首次安装的空目录。已有数据库必须先按“从 v0.1 升级”操作，不能提前 chown。
+# 容器使用 node 用户（UID/GID 1000）。
+sudo chown 1000:1000 data
+sudo chmod 700 data
+
 docker compose build
-docker compose run --rm openscout
+
+# 密码以隐藏方式输入，仅通过 stdin 传入，不进入命令历史。
+read -rs -p '管理密码（至少 12 字符）: ' scout_password; echo
+printf '%s' "$scout_password" | docker compose run --rm -T --no-deps openscout npm run --silent password
+unset scout_password
+# 将输出的 scrypt:... 哈希填入 .env 的 DASHBOARD_PASSWORD_HASH。
+# 可选：填写 GITHUB_TOKEN；启用 AI 再填写 LLM_API_KEY 和 LLM_MODEL。
+
+docker compose up -d
+docker compose ps
+docker compose logs --tail=50 openscout
+```
+
+在自己的电脑建立隧道（`user@server` 换成实际 SSH 登录地址）：
+
+```bash
+ssh -N -L 127.0.0.1:3000:127.0.0.1:3000 user@server
+```
+
+浏览器打开 `http://127.0.0.1:3000`，输入生成哈希时的原密码。若本地 3000 被占用，可将 `-L` 第一个端口改成 13000，并在浏览器访问该本地端口。首次没有数据，在“扫描状态”点击“运行一次扫描”。
+
+健康检查访问登录页，不返回数据库内容。容器以非 root 用户运行，限制 Linux capabilities，并通过 `.dockerignore` 排除密钥、数据库和本地依赖。
+
+## 原生开发与测试
+
+使用 Node **22.22.2 或更新版本**，以及 Python 3、make、g++（SQLite 原生模块没有可用预编译包时使用）。使用锁文件安装：
+
+```bash
+npm ci
+cp .env.example .env
+chmod 600 .env
+read -rs -p '管理密码（至少 12 字符）: ' scout_password; echo
+printf '%s' "$scout_password" | npm run --silent password
+unset scout_password
+# 将哈希填入 .env 的 DASHBOARD_PASSWORD_HASH。
+npm run typecheck
+npm test
+# 浏览器端到端测试（首次安装 Chromium）
+npx playwright install chromium
+npm run test:browser
+# 或使用已安装的 Chromium：PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npm run test:browser
+npm start
+```
+
+`npm test` 使用临时数据库和受控 GitHub / LLM 响应，覆盖 v0.1 数据迁移、连续 / 缺失日的 Star 展示、选题校验与持久化、扫描锁与中断、失败与部分失败、登录与退出、过期会话、限流、CSRF / Origin / Host 防护、内容转义、报告访问控制。不会请求真实付费 LLM，也不会修改 `data/`。浏览器测试另外覆盖真实表单登录、页面导航、选题编辑、扫描和报告下载、390px 移动布局及退出登录；GitHub Actions 执行上述检查。
+
+不配置登录哈希也可单独运行批处理：
+
+```bash
+npm run scan
+# 或在 Compose 环境复用相同 data 卷与 .env；不会启动第二个 Web 服务。
+docker compose run --rm --no-deps openscout npm run scan
 ls data/report-*.md
 ```
 
-不配置 LLM 时仍可生成候选报告；GitHub API 未认证额度较低。不要提交 .env、data 或日志中的敏感信息。
+### 配置项
 
-## 定时运行
+| 配置 | 默认 / 用途 |
+| --- | --- |
+| `DASHBOARD_PASSWORD_HASH` | Web 必需，使用 `npm run password` 生成；扫描 CLI 不需要 |
+| `DASHBOARD_HOST` | 原生为 `127.0.0.1`；容器中由 Compose 设置 |
+| `PORT` | 3000；Compose 内请保持 3000，外部本地端口可改映射 |
+| `DASHBOARD_ORIGIN` | 可选，仅在已配置 HTTPS 反向代理时设置为其 origin |
+| `DATA_DIR` | 原生 `./data`，容器 `/app/data` |
+| `GITHUB_TOKEN` | 可选 GitHub REST token，用于提高搜索配额；Git 的平台代理凭据不等同于 REST token |
+| `MAX_CANDIDATES` / `MAX_ANALYSES` | 默认 30 / 10，允许 0–100 整数 |
+| `LLM_API_KEY` / `LLM_MODEL` | 两者均有值时才调用 AI；不配置仍正常生成候选与报告 |
+| `LLM_BASE_URL` | 默认 `https://api.openai.com/v1`；只支持 HTTPS 的兼容 API |
 
-在服务器上使用 `crontab -e`，按服务器时区调整，例如服务器采用 Asia/Shanghai 时：
+需要网络访问 `api.github.com:443`；启用 AI 还需要所选 API 域名。依赖安装需要 npm registry，首次构建可能需要 GitHub 的 SQLite 预编译包或本地编译。遇到企业 / 云代理时使用受信任 CA，不要关闭 TLS 校验。Node 22.22.2 支持 `NODE_OPTIONS=--use-env-proxy`；按实际代理配置启用。Docker 构建可传入 `--build-arg HTTPS_PROXY`、`--build-arg HTTP_PROXY` 和可选 BuildKit CA secret `--secret id=npm_ca,src=/path/to/ca.pem`，CA 不会保留到镜像层。运行时仍需单独挂载 CA 并设置 `NODE_EXTRA_CA_CERTS`。
 
-```cron
-0 7 * * * cd /opt/openscout && /usr/bin/docker compose run --rm openscout >> /opt/openscout/cron.log 2>&1
+### 扫描状态与失败处理
+
+- `succeeded`：所有 GitHub 查询及已启用的 AI 分析成功。有效的空搜索也可能为零候选。
+- `partial`：部分 GitHub 查询或 AI 分析失败，保留已成功采集的数据。
+- `failed`：所有 GitHub 查询失败，或报告写入 / 配置等执行错误。
+- `interrupted`：主动终止，或检测到遗留运行心跳超时。
+
+失败与部分失败时 CLI 返回非零退出码；报告中也注明失败，不能把“生成文件”当成采集成功。上游响应正文、Token、原始异常不保存到页面或日志；运行状态保留计数和安全提示，排查时检查域名放行、配额、凭据与数据目录权限。同日重扫会更新同日快照和 `report-YYYY-MM-DD.md`；历史运行的报告链接因此指向当天最新版本，而运行计数独立保留。
+
+扫描锁覆盖 SQLite 文件共享的 CLI 与 Web 进程，不覆盖不同数据目录。心跳写入异常会中止在途请求，不会从计时器抛出未捕获异常；数据库故障不会被记为 LLM 请求失败。若结束状态也无法写入，运行会暂留 `running`；数据库恢复且最后一次持久化心跳超过两分钟后，启动、扫描触发或状态页访问会将其回收为 `interrupted`。未过期的租约不会被容器重启立即抢占，过期旧进程也不能复活心跳、覆盖新状态或继续发布结果。不要让多个不同时钟的宿主机共享 SQLite 文件，也不要把 SQLite 放在网络文件系统。手动关停会取消在途请求并记录中断。扫描批量写入仓库和快照使用同一事务；AI 保存失败会使扫描失败并保留此前成功的分析。结束状态写入被拒绝时不会覆盖已有的当日报告；SQLite 事务与文件系统无法在机器断电时提供跨资源原子性，因此硬中断后应以运行记录和数据库完整性检查为准，遗留 `.tmp` 文件不是已完成报告。
+
+## 从 v0.1 升级 / 备份
+
+升级按 **停止全部写入 → 完整备份并验证 → 更改所有权 → 非 root 迁移并验证 → 按需启动** 的顺序执行。v0.1 可能留下 root 所有的 0600 数据库、WAL / SHM 和 0700 目录；不能先 `chown` 再备份，也不能只复制主 `.db` 而漏掉尚未 checkpoint 的 WAL。不要通过删除数据库、重建空目录或 `chmod 777` 解决权限错误。
+
+1. 暂停 cron / systemd 等定时任务，停止全部 Web、一次性 CLI 和手动扫描进程，确认没有任何写入者。`docker compose down` 不能代替检查独立运行的 CLI 容器。`--offline` 是对已停写的显式声明，工具不会替你停止外部任务。
+2. 保留原 `.env`，构建新镜像；构建不会访问数据卷。不要此时运行 `up` 或扫描。
+3. 运行离线准备工具。它先复制整个目录（包括 WAL、SHM、Markdown 和其他普通文件），验证所有文件 SHA-256、SQLite 完整性及三张旧表的行数 / 内容摘要，然后才把**原数据目录**交给 UID/GID 1000。符号链接、不可读文件、源文件变化或备份失败都会拒绝交接。备份目录在数据目录之外，由 root 保护，工具不会迁移源库。
+
+```bash
+docker compose down
+# 确认 cron、独立 CLI 等所有写入者也已停止。
+docker compose build
+mkdir -p backups
+docker compose run --rm --no-deps --user 0 \
+  --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \
+  -v "$PWD/backups:/app/backups" --entrypoint node openscout \
+  --import tsx scripts/prepare-upgrade.ts --offline
+# 只有输出“旧数据已完整备份并校验；所有权已交给 UID/GID 1000”才继续。
+# 保存输出中的备份路径、三张旧表的行数和 SHA-256 摘要。
 ```
 
-先通过 `date +%Z` 确认时区。Docker Compose 命令路径通过 `command -v docker` 确认。
+准备命令显式添加 `CHOWN`、`FOWNER`、`DAC_OVERRIDE`，用于读取旧权限目录及交接所有权；这是一次性维护进程的权限，Web 服务仍保留 `cap_drop: ALL` 和非 root 用户。不能仅加 `--user 0`，因为 Compose 默认已移除这些能力。
 
-## 数据边界
+备份位于 `backups/v0.1-<时间>-<UUID>/data/`，旁边的 `manifest.json` 保存原文件权限、所有权、大小、SHA-256 与三张旧表摘要。校验 SQLite 时使用一次性副本，避免污染原始备份的 SHM。仅有目录而没有已完成的 `manifest.json` 不算验证成功的备份。工具若在权限交接中失败，应保留备份、排除权限问题后重试，不能直接启动服务。
 
-- 使用 GitHub 官方 REST 搜索接口，不抓取 Trending 网页。
-- Star 快照只有连续采集后才能计算真实增长，当前列表不能称为 Star 暴涨排行。
-- AI 只根据仓库元数据初筛；不把中文内容供给、安装难度、许可证或付费意愿标为已核实。
-- 部署前审查开源许可证、仓库安全性与第三方服务条款。
-- 若全部 API 请求失败，报告可能为空；应检查日志和凭据。
+4. 使用镜像默认的非 root 用户单独迁移，比较输出的三张旧表行数和 SHA-256 与离线准备工具输出，必须一致。命令拒绝以 root 运行或为缺失的旧库创建空数据库。
 
-## 下一步
+```bash
+docker compose run --rm --no-deps --entrypoint node openscout \
+  --import tsx scripts/migrate.ts
+# 必须退出码为 0，且旧数据摘要一致。此命令不启动 Web，也不请求 GitHub / LLM。
+```
 
-1. 采集 README / LICENSE / issue 证据并建立可解释评分。
-2. 引入中文搜索证据及人工核验状态。
-3. Web Dashboard、认证、人工审批与安全隔离的部署验证。
+首次检测到 v0.1 schema 时，迁移还会先在 `data/backups/v0.1-<UUID>.db` 创建一份包含已提交 WAL 内容的 SQLite 一致性备份，并验证三张旧表摘要；失败时拒绝执行 DDL。新增表和索引在单个 SQLite 事务中创建，失败整体回滚。后续正常启动不会反复创建迁移备份。
+
+5. 迁移验证通过后，按前文生成并配置管理密码哈希。需要启动自己的开发 / 测试实例时，再执行 `docker compose up -d` 并经 SSH 隧道登录。这里只提供操作说明，不自动部署生产服务器。
+
+新版保留原 `repositories`、`snapshots`、`analyses` 和 Markdown，只新增 `topics`、`scan_runs`、`sessions` 与索引。v0.1 没有运行记录，旧扫描不会被追溯伪造为成功运行。恢复时先停写，保留故障目录，将完整验证备份复制到独立恢复目录并核查摘要；不要覆盖或删除唯一的旧数据与备份。不要把测试生成的 fixture 数据当成真实候选。
+
+### 容器升级与中断测试
+
+```bash
+docker build -t openscout:v0.2-review .
+npm run test:containers
+# 测试其他镜像：OPENSCOUT_TEST_IMAGE=openscout:ci npm run test:containers
+```
+
+此测试使用独立 Docker 命名卷，模拟 root 的 0700 目录 / 0600 数据文件、已提交 WAL 与未提交事务，验证备份失败不改权限、非 root 权限交接、迁移前后全部旧行与报告不变。扫描容器实际接收 SIGKILL / SIGTERM；重启检查未提交写入回滚、有效租约不被抢占、过期状态回收以及新扫描可继续。为避免 CI 等待两分钟，**实际杀死容器后**将心跳时间调旧再测试过期恢复。容器和命名卷在结束时清理；测试不挂载真实 `data/`。GitHub Actions 同时执行单元测试、浏览器测试、镜像构建及上述容器测试。
+
+选题笔记、密码哈希和 API key 都应按私有信息保护。不要提交 `.env`、`data/` 或带凭据的日志。此版本为单管理员工作台，不含多用户权限或互联网公开注册。重置密码时先停止后台，更新哈希，并清空 SQLite `sessions` 表以撤销已有会话，然后重启。
+
+## 可选定时扫描
+
+默认不安装 cron。需要时按服务器实际时区设置，例如服务器为 Asia/Shanghai 时每天 07:00：
+
+```cron
+0 7 * * * cd /opt/openscout && /usr/bin/docker compose run --rm --no-deps openscout npm run scan >> /opt/openscout/cron.log 2>&1
+```
+
+先确认 `date +%Z` 和 `command -v docker`。与 Web 扫描撞车时会拒绝第二个运行，不会重复写入。

@@ -5,6 +5,7 @@
 
 # Runtime data
 data/
+/backups/
 *.db
 *.db-wal
 *.db-shm
