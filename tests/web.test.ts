@@ -98,6 +98,41 @@ test('radar uses selected-day snapshots; details escape untrusted content and do
   } finally { await f.cleanup(); }
 });
 
+test('radar switches exact growth windows, keeps default ordering and validates window input', async () => {
+  const f = await setup();
+  try {
+    const day = '2026-10-30';
+    for (const [name, stars, previous, baseline] of [
+      ['a/daily', 150, 100, 140], ['b/weekly', 300, 290, 100],
+      ['c/unknown', 10000, null, null], ['d/zero', 20, 20, 20],
+      ['e/falling', 80, 90, 100], ['f/tie', 300, 290, 100],
+    ] as const) {
+      f.db.prepare('INSERT INTO repositories VALUES(?,?,?,?,?,?,?)').run(name, '', '', '', stars, day, day);
+      f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(name, day, stars);
+      if (previous !== null) f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(name, '2026-10-29', previous);
+      if (baseline !== null) f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(name, '2026-10-23', baseline);
+    }
+    await f.login();
+    const daily = await (await f.get('/?day=' + day)).text();
+    assert.ok(daily.indexOf('/projects/a/daily') < daily.indexOf('/projects/b/weekly'));
+    const weekly = await (await f.get('/?day=' + day + '&window=7')).text();
+    assert.ok(weekly.indexOf('/projects/b/weekly') < weekly.indexOf('/projects/a/daily'));
+    assert.ok(weekly.indexOf('/projects/b/weekly') < weekly.indexOf('/projects/f/tie'));
+    assert.ok(weekly.indexOf('/projects/d/zero') < weekly.indexOf('/projects/e/falling'));
+    assert.ok(weekly.indexOf('/projects/e/falling') < weekly.indexOf('/projects/c/unknown'));
+    assert.match(weekly, /200\.00%/); assert.match(weekly, /3\/8/); assert.match(weekly, /37\.5%/);
+    assert.match(weekly, /历史不足/); assert.match(weekly, /中间缺日/);
+    assert.match(weekly, /value="7" selected/); assert.match(weekly, /value="2026-10-30"/);
+    const detail = await (await f.get('/projects/b/weekly')).text();
+    assert.match(detail, /7 日/); assert.match(detail, /200\.00%/); assert.match(detail, /30 日/);
+    for (const invalid of ['0', '2', '07', '-1', 'NaN', '', '7&window=30']) {
+      assert.equal((await f.get('/?window=' + invalid)).status, 400);
+    }
+    const empty = await (await f.get('/?day=2000-01-01&window=30')).text();
+    assert.match(empty, /此日期暂无候选/);
+  } finally { await f.cleanup(); }
+});
+
 test('editorial changes persist, filter, and reject invalid prices, statuses, oversized fields or CSRF', async () => {
   const f = await setup();
   try {
@@ -167,3 +202,4 @@ test('Web refuses a second running scan and restricts HTTP-only origin and conte
     assert.match(await (await f.get('/runs')).text(), /运行中/);
   } finally { await f.cleanup(); }
 });
+

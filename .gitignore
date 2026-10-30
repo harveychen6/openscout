@@ -19,3 +19,6 @@ coverage/
 *.zip
 *.bak
 *.log
+
+/.local-runtime/
+/release-artifact/
