@@ -25,6 +25,11 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     await page.getByLabel('管理密码').fill(password);
     await Promise.all([page.waitForURL(base + '/'), page.getByRole('button', { name: '登录', exact: true }).click()]);
     assert.match(await page.locator('main').innerText(), /\+30/);
+    await page.getByLabel('增长排序').selectOption('7');
+    await Promise.all([page.waitForURL(/window=7/), page.getByRole('button', { name: '查看', exact: true }).click()]);
+    assert.match(await page.locator('main').innerText(), /历史不足/);
+    assert.match(await page.locator('main').innerText(), /2\/8/);
+    assert.equal(await page.getByLabel('增长排序').inputValue(), '7');
     await Promise.all([page.waitForURL(base + '/projects/' + repository.full_name), page.getByRole('link', { name: repository.full_name, exact: true }).click()]);
     await page.getByRole('heading', { name: 'Star 历史', exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Star 历史', exact: true }).count(), 1);
@@ -55,6 +60,8 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     await page.getByRole('link', { name: '下载 Markdown' }).click();
     assert.match((await downloadPromise).suggestedFilename(), /^report-.*\.md$/);
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(base + '/?window=30');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     await page.goto(base + '/projects/' + repository.full_name);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     await Promise.all([page.waitForURL(base + '/login'), page.getByRole('button', { name: '退出登录' }).click()]);
@@ -62,3 +69,4 @@ test('Chromium: login, radar, history, editorial workflow, scan, download, mobil
     assert.deepEqual(errors, []);
   } finally { await browser?.close(); await app.stop(); f.close(); }
 });
+

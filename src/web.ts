@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { Auth } from './auth.js';
 import { type Db, recoverStaleScans } from './db.js';
+import type { GrowthWindow } from './growth.js';
 import { ScanBusyError, startScan, type ScanOptions } from './scanner.js';
 import { layout, loginPage, projectPage, radarPage, runsPage, statusLabels, stylesheet, topicsPage } from './views.js';
 
@@ -121,7 +122,9 @@ export function createDashboard(options: WebOptions) {
       if (url.pathname === '/') {
         const day = url.searchParams.get('day') ?? undefined;
         if (day !== undefined && !validDay(day)) throw new HttpError(400, '日期格式无效');
-        return send(200, radarPage(db, session, day));
+        const window = url.searchParams.get('window') ?? '1';
+        if (url.searchParams.getAll('window').length > 1 || !['1', '7', '30'].includes(window)) throw new HttpError(400, '增长窗口仅支持 1、7、30 日');
+        return send(200, radarPage(db, session, day, Number(window) as GrowthWindow));
       }
       if (url.pathname === '/topics') {
         const filter = url.searchParams.get('status') || '';
@@ -161,3 +164,4 @@ export function createDashboard(options: WebOptions) {
     await closing;
   } };
 }
+

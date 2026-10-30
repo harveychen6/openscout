@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startScan, ScanBusyError } from '../src/scanner.js';
 import { shanghaiDay } from '../src/db.js';
+import { loadGrowth } from '../src/growth.js';
 import { fixture, json, repository } from './helpers.js';
 
 test('scanner keeps v0.1 data/report workflow, deduplicates, filters forks and repeats same-day safely', async () => {
@@ -28,6 +29,25 @@ test('scanner keeps v0.1 data/report workflow, deduplicates, filters forks and r
     assert.equal((f.db.prepare('SELECT count(*) n FROM snapshots').get() as any).n, 1);
     assert.equal((f.db.prepare('SELECT count(*) n FROM scan_runs').get() as any).n, 2);
     assert.equal(f.db.pragma('integrity_check', { simple: true }), 'ok');
+  } finally { f.close(); }
+});
+
+test('same-day rescans update growth and coverage without adding dates or altering past snapshots', async () => {
+  const f = fixture();
+  try {
+    const day = shanghaiDay();
+    const baseline = new Date(Date.parse(day + 'T00:00:00Z') - 7 * 86400000).toISOString().slice(0, 10);
+    f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(repository.full_name, baseline, 100);
+    for (const stars of [130, 160]) {
+      await startScan(f.db, { dataDir: f.dir, env: {}, fetch: async () => json({ items: [{ ...repository, stargazers_count: stars }] }) }).completion;
+      const metrics = loadGrowth(f.db, day).get(repository.full_name)!;
+      assert.equal(metrics[7].delta, stars - 100);
+      assert.equal(metrics[7].rate, (stars - 100) / 100);
+      assert.equal(metrics[7].observedDays, 2); assert.equal(metrics[7].coverage, 0.25);
+      assert.equal(metrics[7].status, 'incomplete'); assert.equal(metrics[1].delta, null);
+    }
+    assert.equal((f.db.prepare('SELECT stars FROM snapshots WHERE day=?').get(baseline) as any).stars, 100);
+    assert.equal((f.db.prepare('SELECT count(*) n FROM snapshots').get() as any).n, 2);
   } finally { f.close(); }
 });
 
@@ -95,3 +115,4 @@ test('invalid scan limits fail before claiming the lock', () => {
     assert.equal(shanghaiDay(new Date('2026-10-27T17:00:00Z')), '2026-10-28');
   } finally { f.close(); }
 });
+
