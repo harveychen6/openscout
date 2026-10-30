@@ -38,3 +38,33 @@ jobs:
       - run: npm run test:containers
         env:
           OPENSCOUT_TEST_IMAGE: openscout:ci
+      - name: Package the tested image and runtime configuration
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        env:
+          SOURCE_HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tested_commit=$(git rev-parse HEAD)
+          image_ref="openscout:git-${tested_commit}"
+          mkdir release-artifact
+          docker tag openscout:ci "$image_ref"
+          docker save "$image_ref" | gzip > release-artifact/openscout-image.tar.gz
+          docker image inspect "$image_ref" > release-artifact/image-inspect.json
+          node --import tsx scripts/release-package.ts release-artifact "$tested_commit" "$SOURCE_HEAD_COMMIT"
+          (cd release-artifact && sha256sum --check SHA256SUMS)
+          gzip --test release-artifact/openscout-image.tar.gz
+          docker load --input release-artifact/openscout-image.tar.gz
+          docker compose --project-directory "$PWD" -f release-artifact/compose.yaml config --quiet
+      - name: Upload private deployment candidate
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscout-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            release-artifact/openscout-image.tar.gz
+            release-artifact/compose.yaml
+            release-artifact/release.json
+            release-artifact/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

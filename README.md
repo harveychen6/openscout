@@ -232,3 +232,7 @@ npm run test:containers
 
 先确认 `date +%Z` 和 `command -v docker`。与 Web 扫描撞车时会拒绝第二个运行，不会重复写入。
 
+
+## 构建与发布职责
+
+本地进行真实副本与浏览器验收，CI 完成测试并导出私有镜像产物；服务器只加载产物，不构建源码。发布包、安装、回滚与临时资源清单见 [产物部署说明](docs/operations/artifact-deployment.md)。生产切换仍须用户确认。
