@@ -36,7 +36,8 @@ def run():
             'Port ' + str(port), 'ListenAddress 127.0.0.1', 'HostKey ' + str(host_key),
             'PidFile ' + str(root / 'sshd.pid'), 'AuthorizedKeysFile ' + str(root / 'authorized_keys'),
             'StrictModes no', 'PasswordAuthentication no', 'KbdInteractiveAuthentication no',
-            'UsePAM no', 'AllowUsers ' + getpass.getuser(), 'Subsystem sftp internal-sftp',
+            # Hosted runners lock password login; PAM preserves public-key account access.
+            'UsePAM yes', 'AllowUsers ' + getpass.getuser(), 'Subsystem sftp internal-sftp',
         ]) + '\n')
         subprocess.run(['sudo', '-n', 'mkdir', '-p', '/run/sshd'], check=True)
         log = (root / 'sshd.log').open('w')
