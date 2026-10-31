@@ -1,45 +1,29 @@
-# OpenScout：本地验收、CI 构建、服务器部署
+# OpenScout：CI 产物自动部署
 
-生产服务器只安装已通过 CI 的镜像产物。源码调试、浏览器验收、测试与镜像构建在本地或 GitHub Actions 完成。任何生产切换均须用户确认。
+生产服务器只安装 CI 产物，不拉取源码、不运行 npm 安装或构建镜像。完成一次性配置并启用开关后，每次 main push 的完整测试成功会自动部署，无需逐次操作。PR 和普通分支不会部署；默认未启用。
 
-## 产物是什么
+## 发布流程与产物
 
-现有全部检查成功后，PR CI 与 main push CI 会上传私有 Actions artifact，保留14天。普通开发分支 push 不重复上传。包内仅含：
+CI 完成类型、单元、浏览器、容器和部署集成测试后，将测试过的 linux/amd64 镜像与运行配置上传为私有 Actions artifact，保留 14 天。main push 的部署任务下载同一次测试任务返回的准确 artifact ID，通过 SSH 上传到独立暂存目录，运行包内 `deploy.py`，并传入完整提交 SHA。部署任务按生产环境串行，不取消运行中的部署。获得部署并发名额后会查询当前 main 提交；若该运行的提交已经落后则跳过，避免旧 CI 完成较晚时覆盖新版本。检查与安装之间 main 仍可能发生新提交，后续成功运行会继续部署。GitHub Actions 并发组不能保证所有排队发布都逐一执行；以实际运行记录为准。
 
-- `openscout-image.tar.gz`：由容器测试通过的同一个镜像导出，平台 linux/amd64。
-- `compose.yaml`：镜像标签固定为完整已测试提交，没有 build；服务名、`.env`、`./data`、回环端口和扫描命令与开发配置保持一致。
-- `release.json`：镜像 ID、平台、已测试提交 `testedCommit` 与源分支提交 `sourceHeadCommit`。
-- `SHA256SUMS`：上述三个文件的 SHA-256。
+产物包括 `openscout-image.tar.gz`、固定镜像标签且无 build 的 `compose.yaml`、记录测试提交和镜像 ID 的 `release.json`、`deploy.py`，以及覆盖这四个文件的 `SHA256SUMS`。PR 的测试提交可能是合并候选，和 PR 源提交不同；仅 main push 产物用于自动部署。产物不含生产 `.env` 或数据。
 
-PR checkout 默认测试 GitHub 合并候选，因此 testedCommit 可能不同于 PR 分支头；这两个值分别记录，不能冒充相同代码。PR 产物供验收，正式发布选择合并后 main CI 的成功产物，并核对提交。合并不等于已发布。
+## 一次性设置
 
-包内没有生产 `.env`、数据库、会话、密钥或真实验收截图。14天后 Actions artifact 可能过期，获准发布时应另行保留发布包和回滚包。
+1. 准备 linux/amd64 服务器，安装 Docker、Compose v2、Python 3.9 或更新版本和 systemd；准备 `/opt/openscout`、已有 `.env`、数据目录以及 `openscout-scan.timer`。配置 systemd 扫描定时器，确保没有该定时器之外的独立扫描进程或其他未受管理的数据写入者，并核查数据备份恢复方案。服务器不需要 Git、Node 或 npm 来执行部署；应用容器内仍使用其自身运行环境。
+2. 为 GitHub Actions 配置专用 SSH 账号和无密码短语的专用密钥；通过可信渠道核实服务器 SSH 主机指纹，将对应的 known_hosts 条目提供给 Actions。不要关闭主机密钥校验。部署使用 `sudo -n python3` 运行上传的部署脚本，需要预先配置适用的免密码 sudo。**这使该账号具备以 root 执行其上传 Python 脚本的能力，应视为 root 级权限**；限制密钥和账号访问并保护仓库写入权限。根据服务器实际 Python 路径和 sudo 策略配置并验证，不要将宽泛的 sudo 权限误认为受限权限。
+3. 在仓库 Actions 变量中设置 `DEPLOY_HOST`、`DEPLOY_USER`，可选设置 `DEPLOY_PORT`（默认 22）；在 Actions secrets 中设置 `DEPLOY_SSH_KEY` 和 `DEPLOY_KNOWN_HOSTS`。主机名仅接受字母、数字、点和连字符；用户名仅接受小写字母、数字、下划线和连字符（允许末尾 `$`），端口为 1–65535。非默认端口的 known_hosts 条目需匹配 SSH 的 `[主机]:端口` 格式。不要把私钥放进仓库或日志。
+4. 检查分支保护、Actions 权限、上述凭据和服务器状态后，将仓库变量 `OPENSCOUT_AUTO_DEPLOY` 设置为精确的 `true`。未设置或其他值均不部署。工作流本身不要求 GitHub Environment 人工审批；外部配置的保护规则仍可能影响运行。
 
-## 本地验收
+关闭自动部署：将 `OPENSCOUT_AUTO_DEPLOY` 改成其他值或删除。已经运行的任务不会因此自动中止；需要时到 Actions 检查和处理。密钥泄露时应立即撤销服务器公钥并轮换凭据。
 
-工作目录为 `D:\ai\openscout`。真实备份先下载到本地并核对服务器给出的 SHA-256，再复制到独立的临时目录。SQLite 的 WAL 模式可能需要创建辅助文件，因此原备份只用于复制，不直接在不可写挂载中运行 Dashboard。
+## 运行、故障与回滚
 
-使用 Node 22.22.2 和独立临时密码，在仅回环地址、独立端口上验收。复核日期、1/7/30日窗口、缺失提示、详情和选题保存。只修改临时副本，扫描入口使用拒绝外部请求的测试边界；原备份验收前后哈希必须一致。真实备份不提交 GitHub。
+查看对应 main push 的 Actions 测试与 deploy 日志，以任务实际状态判断是否成功；CI 成功并不代表用户侧功能或长期扫描已验收。服务器暂存目录为 `/tmp/openscout-release-<完整提交>-<运行ID>-<尝试次数>-<随机后缀>`，不会自动删除，故障时保留供排查；确认无运行使用后按需单独清理。Actions artifact 会过期，应另行安全保留需要的发布包和回滚资料。
 
-已有的2026-10-30服务器副本验收记录保留为历史证据，不再要求在生产服务器搭建验收环境。
+部署期间应保留 `.env`、数据及备份，核查部署日志和服务器健康状态，定期演练备份恢复。失败时先检查日志、调度器及运行容器状态，避免与仍在执行的任务冲突。回滚需停写并核对备份，恢复可用的旧 Compose 配置和旧镜像，再用 `docker compose up -d --no-build --pull never openscout` 启动；数据库恢复必须另行核对兼容性与完整性，未来出现 schema 迁移时不能假定仅回滚镜像即可。实际部署脚本对失败的处理及备份位置以其日志为准，不应将自动恢复当作替代恢复演练。
 
-## 获准后的服务器安装顺序
-
-以下是发布步骤清单，不是自动执行授权。服务器应为 linux/amd64；安装前核实体系结构、Docker/Compose 可用性及目标目录。
-
-1. 在 GitHub 选择已经通过完整 CI 的 main 发布包，下载并解压到独立的发布暂存目录；查看 release.json，核对 main 提交及平台。
-2. 在暂存目录运行 `sha256sum --check SHA256SUMS`，必须全部通过。之后运行 `docker load --input openscout-image.tar.gz`；用 `docker image inspect` 核对标签对应的镜像 ID 与 release.json 一致。
-3. 在停写前保留当前运行镜像的 ID/可恢复标签、当前 compose.yaml 和配置。暂停 systemd/cron 及全部独立扫描写入者，停止 Web 后，按现有文档做完整备份与校验。不得只停止 Compose 就假定 CLI 已停。
-4. 生产根目录保持 `/opt/openscout`，保留既有 `.env` 和 `data/`。经确认后，把发布包的 compose.yaml 安装到这个根目录。不要直接从暂存目录启动，否则 `./data` 可能指向空目录。
-5. 在 `/opt/openscout` 先运行 `docker compose config --quiet`，然后 `docker compose up -d --no-build --pull never openscout`。此时只使用已经 docker load 的镜像，不执行 git pull、npm install 或 docker build。
-6. 仅做发布后的必要健康检查：容器 healthy、SSH 隧道登录、已有数据可见、运行版本/镜像 ID 正确。确认后恢复每日调度，观察下一次实际运行。
-
-扫描任务原有的 `/opt/openscout` 下 `docker compose run --rm --no-deps openscout npm run scan` 继续读取同一固定镜像配置，不另行编译或换用其他版本。
-
-## 回滚边界
-
-保留旧镜像及旧 Compose。应用失败时先停写，再恢复旧 Compose 并使用 `--no-build --pull never` 启动已保留镜像。本次增长功能没有新 schema；如果未来版本有数据库迁移，不得照搬纯镜像回滚。数据库恢复必须单独核对备份、停写与兼容性，不能覆盖唯一副本。
-
+自动部署依赖 Actions、SSH、服务器磁盘空间及 Docker 可用；主机密钥变更需先通过可信渠道核实并更新 secret。上传的校验和可检测传输损坏，但不能抵御有权同时修改工作流、脚本及校验和的仓库攻击者。生产 SSH 隧道、登录、历史数据和下一次定时扫描仍需在真实环境验证。
 ## 此前服务器临时资源
 
 本次仅整理清单，未经确认不删除：
