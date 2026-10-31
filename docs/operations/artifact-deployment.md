@@ -47,6 +47,14 @@ CI 完成类型、单元、浏览器、容器和部署集成测试后，将测�
 
 ## 自动部署的具体行为
 
+### 跨 Docker 镜像存储后端的标识
+
+镜像 config digest、平台 manifest digest 和 index digest 不是同一个值。实际生产 Docker 29.9.2/containerd 的 `image inspect.Id` 可返回 manifest digest，而 CI 记录的是 config digest；不能将两者直接比较，也不能关闭检查或手工修改发布包。
+
+部署器从已经通过 SHA256SUMS 的 Docker-save 归档解析单一 linux/amd64 config，并校验元数据对象的 SHA-256，再解析指向该 config 的 manifest/index 摘要关系。index 的全部成员都必须可证明指向同一个目标 config；混合或无法解析的 index 不作为等价标识。CI 记录的 ID 和服务器加载后的 ID 必须都属于这一条可验证身份链；错误内容、错误平台、无关联摘要、多镜像归档均拒绝。健康检查和同版本判断接受这条身份链中对应的运行标识；成功记录 imageId 统一为 config digest。回滚记录兼容旧状态文件，并优先保留可解析的旧镜像引用。当前小型单应用产物支持最多 4 GiB 展开归档和 16 MiB 身份元数据；本次实测层累计约 394 MB，远低于该防御性上限。
+
+CI 除原有 Docker 部署恢复测试外，使用隔离的 Docker 29.9.2/containerd daemon 加载同一个已打包镜像，核对 image inspect 和 container inspect 的实际标识。该测试只在 CI 运行，不在生产服务器构建或启动验收容器。
+
 部署入口仅使用 Python 标准库，退出码 `0` 表示成功或相同健康版本无需变更，`1` 表示本次部署失败但原服务未受影响或已成功回滚，`2` 表示恢复失败/需要检查持久化状态。不能将退出码1当作发布成功。
 
 每次运行校验产物与镜像、检查现有服务，暂停 timer 并等待已启动的扫描完成；停止 Web 后再核对无残留扫描容器，完整备份 data（含 WAL/SHM 和报告），比对所有文件哈希，并在备份的临时副本上检查 SQLite 完整性。原 `.env` 不变，旧镜像和已解析的回滚配置保留在受保护备份中。配置以原子替换方式安装，检查镜像 ID、容器 healthy 和回环登录页面后，才恢复原先的定时器状态。原本停用的 timer 不会被擅自启动。

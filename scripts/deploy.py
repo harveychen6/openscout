@@ -13,6 +13,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -40,6 +41,68 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             value.update(block)
     return value.hexdigest()
+
+
+def validate_image_identity(archive, recorded_id, loaded):
+    """Bind Docker config, manifest and index IDs through the verified save archive."""
+    objects = {}
+    budget = metadata_bytes = 0
+    with tarfile.open(archive, 'r|gz') as stream:
+        for entry in stream:
+            budget += entry.size
+            if budget > 4 * 1024 ** 3:
+                raise DeployError('image archive exceeds supported expanded size')
+            name = entry.name.removeprefix('./')
+            if (entry.isfile() and entry.size <= 2 * 1024 ** 2 and
+                    (name == 'manifest.json' or re.fullmatch(r'(?:blobs/sha256/)?[a-f0-9]{64}(?:\.json)?', name))):
+                if name in objects:
+                    raise DeployError('duplicate image identity object')
+                metadata_bytes += entry.size
+                if metadata_bytes > 16 * 1024 ** 2:
+                    raise DeployError('too much image identity metadata')
+                content = stream.extractfile(entry).read()
+                try:
+                    value = json.loads(content)
+                except (ValueError, UnicodeError):
+                    continue
+                if name != 'manifest.json':
+                    named = name.rsplit('/', 1)[-1].removesuffix('.json')
+                    if hashlib.sha256(content).hexdigest() != named:
+                        raise DeployError('image identity object digest mismatch')
+                objects[name] = (value, content)
+    manifests = objects.get('manifest.json', (None, None))[0]
+    if not isinstance(manifests, list) or len(manifests) != 1:
+        raise DeployError('image archive must contain exactly one image')
+    config_name = manifests[0].get('Config')
+    if config_name not in objects:
+        raise DeployError('image config is absent from archive')
+    config, config_bytes = objects[config_name]
+    if (config.get('os') != 'linux' or config.get('architecture') != 'amd64'
+            or loaded.get('Os') != 'linux' or loaded.get('Architecture') != 'amd64'):
+        raise DeployError('loaded image platform differs from release')
+    config_id = 'sha256:' + hashlib.sha256(config_bytes).hexdigest()
+    eligible = {config_id}
+    selected = set()
+    manifests = {'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'}
+    indexes = {'application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'}
+    candidates = {('sha256:' + hashlib.sha256(raw).hexdigest()): value for name, (value, raw) in objects.items()
+                  if name != 'manifest.json' and isinstance(value, dict)}
+    for identity, value in candidates.items():
+        if value.get('mediaType') in manifests and value.get('config', {}).get('digest') == config_id:
+            eligible.add(identity)
+            selected.add(identity)
+    for _ in range(len(candidates)):
+        before = len(eligible)
+        for identity, value in candidates.items():
+            members = value.get('manifests', [])
+            if value.get('mediaType') in indexes and members and all(item.get('digest') in selected for item in members):
+                eligible.add(identity)
+                selected.add(identity)
+        if len(eligible) == before:
+            break
+    if recorded_id not in eligible or loaded.get('Id') not in eligible:
+        raise DeployError('loaded image does not match verified archive identity')
+    return {'configId': config_id, 'imageIds': sorted(eligible)}
 
 
 def atomic_write(path, content, mode=0o600):
@@ -199,8 +262,10 @@ class Deployer:
             raise DeployError('release manifest does not identify an eligible main build')
         self.runner(['docker', 'load', '--input', str(self.release / 'openscout-image.tar.gz')], timeout=300)
         image = json.loads(self.runner(['docker', 'image', 'inspect', ref]))[0]
-        if image['Id'] != manifest['imageId'] or image['Os'] != 'linux' or image['Architecture'] != 'amd64':
-            raise DeployError('loaded image does not match release metadata')
+        identity = validate_image_identity(self.release / 'openscout-image.tar.gz', manifest['imageId'], image)
+        # Keep successful markers stable across image stores, regardless of inspect.Id semantics.
+        manifest['imageId'] = identity['configId']
+        manifest['imageIds'] = identity['imageIds']
         config = json.loads(self.compose('config', '--format', 'json', config=self.release / 'compose.yaml'))
         services = config.get('services', {})
         if set(services) != {'openscout'}:
@@ -224,10 +289,11 @@ class Deployer:
         return manifest
 
     def wait_healthy(self, image_id):
+        expected_ids = {image_id} if isinstance(image_id, str) else set(image_id)
         deadline = time.monotonic() + self.health_timeout
         while True:
             container = self.inspect_container()
-            if container['Image'] != image_id:
+            if container['Image'] not in expected_ids:
                 raise DeployError('running image differs from expected image')
             health = container['State'].get('Health', {}).get('Status')
             if health == 'unhealthy':
@@ -269,11 +335,23 @@ class Deployer:
                 raise DeployError('application configuration symlink is unsupported')
             shutil.copy2(self.app / name, backup / name)
         rollback_tag = 'openscout:rollback-' + backup.name
-        self.runner(['docker', 'tag', current['Image'], rollback_tag])
+        old_ids = {current['Image']}
+        descriptor_id = current.get('ImageManifestDescriptor', {}).get('digest', '')
+        if re.fullmatch(r'sha256:[a-f0-9]{64}', descriptor_id):
+            old_ids.add(descriptor_id)
+        try:
+            self.runner(['docker', 'image', 'inspect', current['Image']])
+            old_reference = current['Image']
+        except DeployError:
+            if descriptor_id not in old_ids or descriptor_id == current['Image']:
+                raise
+            self.runner(['docker', 'image', 'inspect', descriptor_id])
+            old_reference = descriptor_id
+        self.runner(['docker', 'tag', old_reference, rollback_tag])
         old_config['services']['openscout'].pop('build', None)
         old_config['services']['openscout']['image'] = rollback_tag
         atomic_write(backup / 'rollback.compose.json', json.dumps(old_config))
-        self.state = {'backup': str(backup), 'oldImage': current['Image'], 'project': self.project,
+        self.state = {'backup': str(backup), 'oldImage': current['Image'], 'oldImageIds': sorted(old_ids), 'project': self.project,
             'timer': self.timer, 'timerWasActive': self.timer_state() == 'active',
             'stopped': False, 'switching': False, 'schema': None}
         self.phase('prepared')
@@ -323,7 +401,7 @@ class Deployer:
                 raise DeployError('database schema changed; automatic application rollback is unsafe')
             self.install_config(backup / 'compose.yaml')
             self.compose('up', '-d', '--no-build', '--pull', 'never', 'openscout', config=backup / 'rollback.compose.json', timeout=120)
-            self.wait_healthy(self.state['oldImage'])
+            self.wait_healthy(self.state.get('oldImageIds', [self.state['oldImage']]))
         self.restore_timer()
         self.phase('rolled_back')
 
@@ -349,8 +427,8 @@ class Deployer:
                 if current['State'].get('Health', {}).get('Status') != 'healthy':
                     raise DeployError('existing application is not healthy before deployment')
                 marker = self.state_dir / 'current.json'
-                if marker.exists() and json.loads(marker.read_text()).get('commit') == self.expected and current['Image'] == manifest['imageId'] and (self.app / 'compose.yaml').read_text() == (self.release / 'compose.yaml').read_text():
-                    self.wait_healthy(manifest['imageId'])
+                if marker.exists() and json.loads(marker.read_text()).get('commit') == self.expected and current['Image'] in manifest['imageIds'] and (self.app / 'compose.yaml').read_text() == (self.release / 'compose.yaml').read_text():
+                    self.wait_healthy(manifest['imageIds'])
                     self.log('already_current')
                     return 0
                 backup = self.prepare_backup(current)
@@ -371,7 +449,7 @@ class Deployer:
                 self.compose('config', '--quiet')
                 self.compose('up', '-d', '--no-build', '--pull', 'never', 'openscout', timeout=120)
                 self.phase('healthcheck')
-                self.wait_healthy(manifest['imageId'])
+                self.wait_healthy(manifest['imageIds'])
                 if database_schema(self.app / 'data' / 'openscout.db') != self.state['schema']:
                     raise DeployError('deployment changed SQLite schema and requires a migration-specific release')
                 self.phase('restoring_timer')
