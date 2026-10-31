@@ -162,7 +162,8 @@ class SSHTransport:
                                  'python3 -c ' + shlex.quote(remote_source())], input=json.dumps(request),
                                 text=True, capture_output=True, timeout=60)
         if result.returncode:
-            raise TransferError('receiver failed; check SSH access, disk space and staging files')
+            # This boundary contains receiver code and public SSH diagnostics, never secret values.
+            raise TransferError('receiver failed (exit {}): {}'.format(result.returncode, result.stderr.strip()[-1200:]))
         return json.loads(result.stdout)
 
     def put(self, local, remote_name, cancel, deadline, timeout):

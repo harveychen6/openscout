@@ -81,6 +81,10 @@ def run():
             else:
                 raise AssertionError('host identity mismatch was accepted')
             print('Real SSH/SFTP upload, progress, checksum, resume and host verification: PASS')
+        except Exception:
+            print('Temporary localhost sshd diagnostics:')
+            print((root / 'sshd.log').read_text()[-4000:])
+            raise
         finally:
             if daemon.poll() is None:
                 pid_file = root / 'sshd.pid'
