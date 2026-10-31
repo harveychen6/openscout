@@ -22,3 +22,5 @@ coverage/
 
 /.local-runtime/
 /release-artifact/
+__pycache__/
+*.pyc

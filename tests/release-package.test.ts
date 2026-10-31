@@ -13,8 +13,10 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'openscout-release-'));
   const composePath = join(directory, 'development.yaml');
   writeFileSync(composePath, compose);
+  const deployScriptPath = join(directory, 'fixture-deploy.py');
+  writeFileSync(deployScriptPath, '# harmless deployment fixture\n');
   writeFileSync(join(directory, 'openscout-image.tar.gz'), 'controlled archive fixture');
-  return { directory, composePath, commit, sourceHeadCommit, image };
+  return { directory, composePath, deployScriptPath, commit, sourceHeadCommit, image };
 }
 
 test('release metadata pins the tested image and preserves runtime data, env and loopback mappings', async () => {
@@ -28,9 +30,10 @@ test('release metadata pins the tested image and preserves runtime data, env and
     assert.equal(manifest.sourceHeadCommit, sourceHeadCommit);
     assert.equal(manifest.imageId, image.Id);
     assert.equal(manifest.platform, 'linux/amd64');
+    assert.equal(readFileSync(join(f.directory, 'deploy.py'), 'utf8'), readFileSync(f.deployScriptPath, 'utf8'));
     const entries = readFileSync(join(f.directory, 'SHA256SUMS'), 'utf8').trim().split('\n');
-    assert.equal(entries.length, 3);
-    assert.deepEqual(entries.map(line => line.slice(66)).sort(), ['compose.yaml', 'openscout-image.tar.gz', 'release.json']);
+    assert.equal(entries.length, 4);
+    assert.deepEqual(entries.map(line => line.slice(66)).sort(), ['compose.yaml', 'deploy.py', 'openscout-image.tar.gz', 'release.json']);
     for (const line of entries) {
       const digest = createHash('sha256').update(readFileSync(join(f.directory, line.slice(66)))).digest('hex');
       assert.equal(line.slice(0, 64), digest);

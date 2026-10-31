@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, constants, createReadStream, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 interface ImageInfo { Id: string; RepoTags: string[]; Os: string; Architecture: string }
 interface ReleaseOptions {
-  directory: string; composePath: string; commit: string; sourceHeadCommit: string; image: ImageInfo;
+  directory: string; composePath: string; deployScriptPath?: string; commit: string; sourceHeadCommit: string; image: ImageInfo;
 }
 async function sha256(path: string): Promise<string> {
   const hash = createHash('sha256');
@@ -34,7 +34,8 @@ export async function writeReleaseMetadata(options: ReleaseOptions): Promise<voi
   };
   writeFileSync(join(directory, 'compose.yaml'), runtime, { flag: 'wx' });
   writeFileSync(join(directory, 'release.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' });
-  const sums = await Promise.all([archive, 'compose.yaml', 'release.json'].map(async file => `${await sha256(join(directory, file))}  ${file}`));
+  copyFileSync(options.deployScriptPath ?? 'scripts/deploy.py', join(directory, 'deploy.py'), constants.COPYFILE_EXCL);
+  const sums = await Promise.all([archive, 'deploy.py', 'compose.yaml', 'release.json'].map(async file => `${await sha256(join(directory, file))}  ${file}`));
   writeFileSync(join(directory, 'SHA256SUMS'), sums.join('\n') + '\n', { flag: 'wx' });
 }
 

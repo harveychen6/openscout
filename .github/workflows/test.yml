@@ -7,6 +7,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      release_artifact_id: ${{ steps.release_upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,6 +18,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: python3 -m unittest discover -s tests -p 'test_deploy.py' -v
       - run: npx playwright install --with-deps chromium
       - name: Browser end-to-end test
         run: |
@@ -38,6 +41,10 @@ jobs:
       - run: npm run test:containers
         env:
           OPENSCOUT_TEST_IMAGE: openscout:ci
+      - name: Deployment integration test
+        run: sudo -E python3 tests/deploy.integration.py
+        env:
+          OPENSCOUT_TEST_IMAGE: openscout:ci
       - name: Package the tested image and runtime configuration
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         env:
@@ -56,15 +63,79 @@ jobs:
           docker load --input release-artifact/openscout-image.tar.gz
           docker compose --project-directory "$PWD" -f release-artifact/compose.yaml config --quiet
       - name: Upload private deployment candidate
+        id: release_upload
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: openscout-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             release-artifact/openscout-image.tar.gz
+            release-artifact/deploy.py
             release-artifact/compose.yaml
             release-artifact/release.json
             release-artifact/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.OPENSCOUT_AUTO_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: openscout-production
+      cancel-in-progress: false
+    steps:
+      - name: Skip releases superseded by main
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$current" == "$COMMIT" ]]; then
+            echo 'eligible=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Release superseded by a newer main commit; skipping deployment.'
+          fi
+      - name: Download tested release artifact
+        if: steps.freshness.outputs.eligible == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.test.outputs.release_artifact_id }}
+          path: release-artifact
+          merge-multiple: true
+      - name: Install release on server
+        if: steps.freshness.outputs.eligible == 'true'
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          COMMIT: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Invalid DEPLOY_HOST' >&2; exit 1; }
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || { echo 'Invalid DEPLOY_USER' >&2; exit 1; }
+          [[ "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$DEPLOY_PORT >= 1 && 10#$DEPLOY_PORT <= 65535 )) || { echo 'Invalid DEPLOY_PORT' >&2; exit 1; }
+          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] || exit 1
+          [[ -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_KNOWN_HOSTS" ]] || { echo 'Missing SSH credentials' >&2; exit 1; }
+          secret_dir=$(mktemp -d)
+          trap 'rm -rf "$secret_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$secret_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$secret_dir/known_hosts"
+          chmod 600 "$secret_dir/key" "$secret_dir/known_hosts"
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          ssh-keygen -y -P '' -f "$secret_dir/key" > /dev/null
+          ssh_options=(-i "$secret_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$secret_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+          stage="/tmp/openscout-release-${COMMIT}-${RUN_ID}-${RUN_ATTEMPT}-$(openssl rand -hex 12)"
+          target="${DEPLOY_USER}@${DEPLOY_HOST}"
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" "mkdir -m 700 '$stage'"
+          scp "${ssh_options[@]}" -P "$DEPLOY_PORT" release-artifact/{deploy.py,compose.yaml,release.json,SHA256SUMS,openscout-image.tar.gz} "$target:$stage/"
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" "sudo -n python3 '$stage/deploy.py' --release-dir '$stage' --expected-commit '$COMMIT' --app-dir /opt/openscout --project openscout --timer openscout-scan.timer"

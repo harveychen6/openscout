@@ -13,3 +13,4 @@ coverage
 tests
 
 release-artifact
+**/__pycache__
