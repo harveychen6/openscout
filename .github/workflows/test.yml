@@ -19,6 +19,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: python3 -m unittest discover -s tests -p 'test_deploy.py' -v
+      - run: python3 -m unittest discover -s tests -p 'test_image_identity.py' -v
       - run: python3 -m unittest discover -s tests -p 'test_upload_release.py' -v
       - name: Release upload SSH integration
         run: |
@@ -68,6 +69,9 @@ jobs:
           gzip --test release-artifact/openscout-image.tar.gz
           docker load --input release-artifact/openscout-image.tar.gz
           docker compose --project-directory "$PWD" -f release-artifact/compose.yaml config --quiet
+      - name: Docker 29 containerd image identity integration
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: python3 tests/image_identity.integration.py release-artifact
       - name: Upload private deployment candidate
         id: release_upload
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'

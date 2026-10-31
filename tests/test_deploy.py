@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +16,8 @@ deploy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deploy)
 COMMIT = '1' * 40
 OLD = 'sha256:' + 'a' * 64
-NEW = 'sha256:' + 'b' * 64
+CONFIG_BYTES = b'{"architecture":"amd64","os":"linux"}'
+NEW = 'sha256:' + hashlib.sha256(CONFIG_BYTES).hexdigest()
 
 
 class Runtime:
@@ -107,7 +109,13 @@ class DeploymentTests(unittest.TestCase):
                 "INSERT INTO snapshots VALUES('test/repo','2026-10-30',123);")
         db.close()
         (self.app / 'data' / 'report.md').write_text('real report fixture')
-        (self.release / 'openscout-image.tar.gz').write_bytes(b'archive boundary fixture')
+        with tarfile.open(self.release / 'openscout-image.tar.gz', 'w:gz') as archive:
+            config_name = NEW[7:] + '.json'
+            for name, content in ((config_name, CONFIG_BYTES),
+                    ('manifest.json', json.dumps([{'Config': config_name, 'Layers': []}]).encode())):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
         (self.release / 'compose.yaml').write_text('services:\n  openscout:\n    image: openscout:git-' + COMMIT + '\n')
         (self.release / 'deploy.py').write_text('# controlled deployment payload\n')
         (self.release / 'release.json').write_text(json.dumps({'schemaVersion': 1,
@@ -153,6 +161,59 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self.runtime.running)
         self.assertTrue(self.runtime.timer)
         self.assertEqual((self.app / 'compose.yaml').read_text(), self.old_config)
+
+    def test_manifest_id_store_deploys_and_same_version_is_a_healthy_noop(self):
+        document = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+            'config': {'digest': NEW}, 'layers': []}).encode()
+        manifest_id = 'sha256:' + hashlib.sha256(document).hexdigest()
+        with tarfile.open(self.release / 'openscout-image.tar.gz', 'w:gz') as archive:
+            for name, content in ((NEW[7:] + '.json', CONFIG_BYTES),
+                    ('blobs/sha256/' + manifest_id[7:], document),
+                    ('manifest.json', json.dumps([{'Config': NEW[7:] + '.json', 'Layers': []}]).encode())):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
+        self.sums()
+        original = self.runtime.__call__
+        def manifest_store(args, timeout=60):
+            if args[:3] == ['docker', 'image', 'inspect'] and args[-1].startswith('openscout:git-'):
+                return json.dumps([{'Id': manifest_id, 'Os': 'linux', 'Architecture': 'amd64'}])
+            result = original(args, timeout)
+            if args[:2] == ['docker', 'compose'] and 'up' in args and self.runtime.image == NEW:
+                self.runtime.image = manifest_id
+            return result
+        def invoke():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return deploy.Deployer(self.app, self.release, COMMIT, runner=manifest_store,
+                    probe=lambda: True, health_timeout=.1, drain_timeout=.1).run()
+        self.assertEqual(invoke(), 0)
+        self.assertEqual(self.runtime.image, manifest_id)
+        self.assertEqual(json.loads((self.app / '.deployment' / 'current.json').read_text())['imageId'], NEW)
+        self.assertEqual(invoke(), 0)
+        self.assertEqual(len(list((self.app / 'backups').glob('deploy-*'))), 1)
+
+    def test_rollback_accepts_runtime_descriptor_and_uses_resolvable_old_reference(self):
+        old_manifest = 'sha256:' + 'c' * 64
+        original = self.runtime.__call__
+        self.runtime.bad_new = True
+        def descriptor_store(args, timeout=60):
+            if args[:3] == ['docker', 'image', 'inspect'] and args[-1] == OLD:
+                raise deploy.DeployError('config reference is unavailable in this store')
+            result = original(args, timeout)
+            if args[:2] == ['docker', 'inspect']:
+                values = json.loads(result)
+                values[0]['ImageManifestDescriptor'] = {'digest': old_manifest}
+                return json.dumps(values)
+            if args[:2] == ['docker', 'compose'] and 'up' in args and 'rollback.compose.json' in ' '.join(args):
+                self.runtime.image = old_manifest
+            return result
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = deploy.Deployer(self.app, self.release, COMMIT, runner=descriptor_store,
+                probe=lambda: True, health_timeout=.1, drain_timeout=.1).run()
+        self.assertEqual(result, 1)
+        self.assertEqual(self.runtime.image, old_manifest)
+        self.assertTrue(self.runtime.timer)
+        self.assertTrue(self.runtime.running)
 
     def test_bad_rollback_keeps_timer_paused_and_records_recovery_required(self):
         self.runtime.bad_new = self.runtime.bad_old = True
