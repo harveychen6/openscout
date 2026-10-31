@@ -19,6 +19,12 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: python3 -m unittest discover -s tests -p 'test_deploy.py' -v
+      - run: python3 -m unittest discover -s tests -p 'test_upload_release.py' -v
+      - name: Release upload SSH integration
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server
+          python3 tests/upload.integration.py
       - run: npx playwright install --with-deps chromium
       - name: Browser end-to-end test
         run: |
@@ -81,11 +87,14 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.OPENSCOUT_AUTO_DEPLOY == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     concurrency:
       group: openscout-production
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Skip releases superseded by main
         id: freshness
         env:
@@ -118,24 +127,29 @@ jobs:
           COMMIT: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARTIFACT_ID: ${{ needs.test.outputs.release_artifact_id }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Invalid DEPLOY_HOST' >&2; exit 1; }
           [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || { echo 'Invalid DEPLOY_USER' >&2; exit 1; }
           [[ "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$DEPLOY_PORT >= 1 && 10#$DEPLOY_PORT <= 65535 )) || { echo 'Invalid DEPLOY_PORT' >&2; exit 1; }
-          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || exit 1
           [[ -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_KNOWN_HOSTS" ]] || { echo 'Missing SSH credentials' >&2; exit 1; }
           secret_dir=$(mktemp -d)
           trap 'rm -rf "$secret_dir"' EXIT
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$secret_dir/key"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$secret_dir/known_hosts"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$secret_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$secret_dir/known_hosts"
           chmod 600 "$secret_dir/key" "$secret_dir/known_hosts"
           unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
-          ssh-keygen -y -P '' -f "$secret_dir/key" > /dev/null
+          if ! ssh-keygen -y -P '' -f "$secret_dir/key" > /dev/null 2>&1; then
+            echo 'DEPLOY_SSH_KEY must contain a complete, unencrypted private key, not a file path or public key.' >&2
+            exit 1
+          fi
           ssh_options=(-i "$secret_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$secret_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-          stage="/tmp/openscout-release-${COMMIT}-${RUN_ID}-${RUN_ATTEMPT}-$(openssl rand -hex 12)"
+          stage="/tmp/openscout-release-${COMMIT}-${ARTIFACT_ID}"
           target="${DEPLOY_USER}@${DEPLOY_HOST}"
-          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" "mkdir -m 700 '$stage'"
-          scp "${ssh_options[@]}" -P "$DEPLOY_PORT" release-artifact/{deploy.py,compose.yaml,release.json,SHA256SUMS,openscout-image.tar.gz} "$target:$stage/"
+          python3 scripts/upload_release.py --host "$DEPLOY_HOST" --user "$DEPLOY_USER" \
+            --port "$DEPLOY_PORT" --identity "$secret_dir/key" --known-hosts "$secret_dir/known_hosts" \
+            --remote-dir "$stage" --release-dir release-artifact
           ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" "sudo -n python3 '$stage/deploy.py' --release-dir '$stage' --expected-commit '$COMMIT' --app-dir /opt/openscout --project openscout --timer openscout-scan.timer"
