@@ -26,7 +26,7 @@ class LocalTransport:
         self.active = self.maximum = 0
         self.lock = threading.Lock()
 
-    def rpc(self, request):
+    def rpc(self, request, *, deadline, cancel):
         return upload.receive(self.root, request)
 
     def put(self, local, remote_name, cancel, deadline, timeout):
@@ -177,6 +177,27 @@ class UploadTests(unittest.TestCase):
         self.assertTrue(any(0 < e['bytes'] < len(self.payload) for e in progress))
         self.assertTrue(any(e['eta_seconds'] is not None for e in progress))
 
+    def test_all_remote_operations_receive_one_shared_deadline(self):
+        original = self.transport.rpc
+        deadlines = []
+        def record(request, **kwargs):
+            deadlines.append(kwargs['deadline'])
+            return original(request, **kwargs)
+        self.transport.rpc = record
+        self.transfer()
+        self.assertGreater(len(deadlines), 2)
+        self.assertEqual(len(set(deadlines)), 1)
+
+    def test_local_checksum_work_counts_toward_total_deadline(self):
+        original = upload.digest
+        def slow(path, *args, **kwargs):
+            time.sleep(.2)
+            return original(path, *args, **kwargs)
+        with patch.object(upload, 'digest', side_effect=slow):
+            with self.assertRaises(upload.TransferError):
+                self.transfer(total_timeout=.1)
+        self.assertFalse(self.remote.exists())
+
     @unittest.skipUnless(os.name == 'posix', 'process-group timeout is exercised in Linux CI')
     def test_hung_sftp_process_is_killed_at_chunk_timeout(self):
         fake_bin = Path(self.temp.name) / 'bin'
@@ -190,6 +211,20 @@ class UploadTests(unittest.TestCase):
             with self.assertRaises(upload.TransferError):
                 transport.put(self.local / 'deploy.py', 'chunks/000000-' + 'b' * 64 + '.part',
                               threading.Event(), time.monotonic() + 10, .1)
+        self.assertLess(time.monotonic() - before, 3)
+
+    @unittest.skipUnless(os.name == 'posix', 'process-group timeout is exercised in Linux CI')
+    def test_hung_receiver_process_obeys_total_deadline(self):
+        fake_bin = Path(self.temp.name) / 'bin'
+        fake_bin.mkdir()
+        fake_ssh = fake_bin / 'ssh'
+        fake_ssh.write_text('#!/bin/sh\nsleep 60\n')
+        fake_ssh.chmod(0o700)
+        transport = upload.SSHTransport('localhost', 'runner', 22, 'key', 'hosts', '/tmp/openscout-release-' + 'a' * 40 + '-1')
+        before = time.monotonic()
+        with patch.dict(os.environ, {'PATH': str(fake_bin) + os.pathsep + os.environ['PATH']}):
+            with self.assertRaises(upload.TransferError):
+                transport.rpc({'op': 'prepare'}, deadline=time.monotonic() + .1, cancel=threading.Event())
         self.assertLess(time.monotonic() - before, 3)
 
 

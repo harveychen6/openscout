@@ -23,10 +23,12 @@ class TransferError(Exception):
     pass
 
 
-def digest(path):
+def digest(path, deadline=None):
     value = hashlib.sha256()
     with path.open('rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TransferError('total upload deadline exceeded during checksum')
             value.update(block)
     return value.hexdigest()
 
@@ -138,9 +140,12 @@ def receive(root, request):
 
 def remote_source():
     definitions = '\n\n'.join(inspect.getsource(f) for f in (TransferError, digest, safe_child, validate_remote_directory, receive))
-    return ('import base64, hashlib, json, os, re, sys\nfrom pathlib import Path\n'
+    return ('import base64, hashlib, json, os, re, signal, sys, time\nfrom pathlib import Path\n'
             + 'FILES = ' + repr(FILES) + '\n' + definitions
-            + '\nr=json.load(sys.stdin); validate_remote_directory(r["directory"]); '
+            + '\ndef expired(signum, frame):\n    raise TransferError("remote operation deadline exceeded")\n'
+            + 'r=json.load(sys.stdin); signal.signal(signal.SIGALRM, expired); '
+            + 'signal.setitimer(signal.ITIMER_REAL, max(0.001, float(r["timeout"]))); '
+            + 'validate_remote_directory(r["directory"]); '
             + 'print(json.dumps(receive(Path(r["directory"]),r)))\n')
 
 
@@ -156,15 +161,30 @@ class SSHTransport:
                         '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=15',
                         '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4']
 
-    def rpc(self, request):
-        request = dict(request, directory=self.directory)
-        result = subprocess.run(['ssh', *self.options, '-p', str(self.port), self.target,
-                                 'python3 -c ' + shlex.quote(remote_source())], input=json.dumps(request),
-                                text=True, capture_output=True, timeout=60)
-        if result.returncode:
+    def rpc(self, request, *, deadline, cancel):
+        if cancel.is_set() or time.monotonic() >= deadline:
+            raise TransferError('total upload deadline exceeded')
+        request = dict(request, directory=self.directory, timeout=deadline - time.monotonic())
+        process = subprocess.Popen(['ssh', *self.options, '-p', str(self.port), self.target,
+                                    'python3 -c ' + shlex.quote(remote_source())],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=(os.name == 'posix'))
+        payload = json.dumps(request).encode('utf-8')
+        try:
+            while True:
+                if cancel.is_set() or time.monotonic() >= deadline:
+                    raise TransferError('remote operation cancelled or total deadline exceeded')
+                try:
+                    stdout, stderr = process.communicate(payload, timeout=min(.2, deadline - time.monotonic()))
+                    break
+                except subprocess.TimeoutExpired:
+                    payload = None
+        finally:
+            stop_process(process)
+        if process.returncode:
             # This boundary contains receiver code and public SSH diagnostics, never secret values.
-            raise TransferError('receiver failed (exit {}): {}'.format(result.returncode, result.stderr.strip()[-1200:]))
-        return json.loads(result.stdout)
+            raise TransferError('receiver failed (exit {}): {}'.format(process.returncode, stderr.decode('utf-8', 'replace').strip()[-1200:]))
+        return json.loads(stdout)
 
     def put(self, local, remote_name, cancel, deadline, timeout):
         if not re.fullmatch(r'chunks/[0-9]{6}-[a-f0-9]{64}\.part', remote_name):
@@ -182,18 +202,22 @@ class SSHTransport:
                 if process.returncode:
                     raise TransferError('SFTP chunk upload failed')
             finally:
-                if process.poll() is None:
-                    if os.name == 'posix':
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        process.kill()
-                    process.wait()
+                stop_process(process)
 
 
-def release_hashes(directory):
+def stop_process(process):
+    if process.poll() is None:
+        if os.name == 'posix':
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            process.kill()
+        process.wait()
+
+
+def release_hashes(directory, deadline):
     sums = safe_child(directory, 'SHA256SUMS').read_text(encoding='utf-8')
     hashes = {}
     for line in sums.splitlines():
@@ -205,7 +229,7 @@ def release_hashes(directory):
         raise TransferError('release checksum list must contain exactly four expected files')
     for name, expected in hashes.items():
         path = safe_child(directory, name)
-        if not path.is_file() or digest(path) != expected:
+        if not path.is_file() or digest(path, deadline) != expected:
             raise TransferError('local release checksum failed: ' + name)
     return hashes
 
@@ -216,14 +240,19 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
     if (not 1 <= workers <= 8 or chunk_size <= 0 or attempts < 1 or total_timeout <= 0
             or chunk_timeout <= 0 or progress_interval <= 0 or retry_delay < 0):
         raise TransferError('invalid transfer settings')
-    hashes = release_hashes(directory)
     start = time.monotonic()
     deadline = start + total_timeout
     cancel = threading.Event()
+    hashes = release_hashes(directory, deadline)
+
+    def rpc(request):
+        return transport.rpc(request, deadline=deadline, cancel=cancel)
     with tempfile.TemporaryDirectory(prefix='openscout-upload-') as temporary:
         chunks = []
         with (directory / 'openscout-image.tar.gz').open('rb') as source:
             for i, block in enumerate(iter(lambda: source.read(chunk_size), b'')):
+                if time.monotonic() >= deadline:
+                    raise TransferError('total upload deadline exceeded during splitting')
                 sha = hashlib.sha256(block).hexdigest()
                 name = '{:06d}-{}'.format(i, sha)
                 (Path(temporary) / name).write_bytes(block)
@@ -231,7 +260,7 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
         common = {'chunks': chunks, 'sha': hashes['openscout-image.tar.gz'], 'size': sum(c['size'] for c in chunks)}
         if time.monotonic() >= deadline:
             raise TransferError('total upload deadline exceeded')
-        prepared = transport.rpc(dict(common, op='prepare'))
+        prepared = rpc(dict(common, op='prepare'))
         completed = set(prepared['verified'])
         resumed = common['size'] if prepared['archive'] else sum(c['size'] for c in chunks if c['name'] in completed)
         report({'phase': 'uploading', 'bytes': resumed, 'total': common['size'], 'resumed_bytes': resumed, 'workers': workers})
@@ -242,7 +271,7 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
                     raise TransferError('total upload deadline exceeded')
                 try:
                     transport.put(Path(temporary) / c['name'], 'chunks/' + c['name'] + '.part', cancel, deadline, chunk_timeout)
-                    transport.rpc(dict(common, op='verify', name=c['name']))
+                    rpc(dict(common, op='verify', name=c['name']))
                     return c['name']
                 except (TransferError, subprocess.SubprocessError, OSError):
                     if attempt + 1 == attempts or cancel.wait(min(retry_delay * 2 ** attempt, max(0, deadline - time.monotonic()))):
@@ -265,7 +294,7 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
                 now = time.monotonic()
                 if now - last_progress >= progress_interval:
                     try:
-                        current = transport.rpc(dict(common, op='status'))['bytes']
+                        current = rpc(dict(common, op='status'))['bytes']
                         rate = max(0, current - last_bytes) / max(.001, now - last_progress)
                         eta = round((common['size'] - current) / rate) if rate > 0 else None
                         report({'phase': 'uploading', 'bytes': current, 'total': common['size'],
@@ -277,7 +306,7 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
             if time.monotonic() >= deadline:
                 raise TransferError('total upload deadline exceeded')
             metadata = {n: base64.b64encode((directory / n).read_bytes()).decode('ascii') for n in (*FILES[1:], 'SHA256SUMS')}
-            transport.rpc(dict(common, op='finish', metadata=metadata, hashes=hashes))
+            rpc(dict(common, op='finish', metadata=metadata, hashes=hashes))
             report({'phase': 'verified', 'bytes': common['size'], 'total': common['size']})
         finally:
             cancel.set()
