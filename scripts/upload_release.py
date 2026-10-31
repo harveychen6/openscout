@@ -286,6 +286,9 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
 
 
 def main():
+    def interrupted(signum, frame):
+        raise TransferError('upload interrupted; verified chunks retained')
+    signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('host', 'user', 'identity', 'known-hosts', 'remote-dir', 'release-dir'):
         parser.add_argument('--' + name, required=True)

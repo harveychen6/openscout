@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('upload_release', Path(__file__).resolve().parents[1] / 'scripts' / 'upload_release.py')
 upload = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = upload
 SPEC.loader.exec_module(upload)
 
 

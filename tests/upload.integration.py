@@ -7,12 +7,14 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 
 spec = importlib.util.spec_from_file_location('upload_release', Path(__file__).resolve().parents[1] / 'scripts' / 'upload_release.py')
 upload = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = upload
 spec.loader.exec_module(upload)
 
 
