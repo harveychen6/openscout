@@ -177,7 +177,7 @@ class UploadTests(unittest.TestCase):
         self.assertTrue(any(0 < e['bytes'] < len(self.payload) for e in progress))
         self.assertTrue(any(e['eta_seconds'] is not None for e in progress))
 
-    def test_all_remote_operations_receive_one_shared_deadline(self):
+    def test_remote_operations_cannot_exceed_the_total_deadline(self):
         original = self.transport.rpc
         deadlines = []
         def record(request, **kwargs):
@@ -186,7 +186,22 @@ class UploadTests(unittest.TestCase):
         self.transport.rpc = record
         self.transfer()
         self.assertGreater(len(deadlines), 2)
-        self.assertEqual(len(set(deadlines)), 1)
+        self.assertTrue(all(value <= deadlines[0] for value in deadlines))
+
+    def test_block_verification_is_bounded_by_chunk_attempt_timeout(self):
+        original = self.transport.rpc
+        def hung_verify(request, **kwargs):
+            if request['op'] == 'verify':
+                while time.monotonic() < kwargs['deadline']:
+                    time.sleep(.01)
+                raise upload.TransferError('controlled slow chunk verification')
+            return original(request, **kwargs)
+        self.transport.rpc = hung_verify
+        before = time.monotonic()
+        with self.assertRaises(upload.TransferError):
+            self.transfer(total_timeout=3, chunk_timeout=.1, attempts=1)
+        self.assertLess(time.monotonic() - before, 1)
+        self.assertFalse((self.remote / 'openscout-image.tar.gz').exists())
 
     def test_local_checksum_work_counts_toward_total_deadline(self):
         original = upload.digest

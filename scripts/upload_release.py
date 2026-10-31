@@ -245,8 +245,9 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
     cancel = threading.Event()
     hashes = release_hashes(directory, deadline)
 
-    def rpc(request):
-        return transport.rpc(request, deadline=deadline, cancel=cancel)
+    def rpc(request, operation_deadline=None):
+        limit = deadline if operation_deadline is None else min(deadline, operation_deadline)
+        return transport.rpc(request, deadline=limit, cancel=cancel)
     with tempfile.TemporaryDirectory(prefix='openscout-upload-') as temporary:
         chunks = []
         with (directory / 'openscout-image.tar.gz').open('rb') as source:
@@ -270,8 +271,9 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
                 if cancel.is_set() or time.monotonic() >= deadline:
                     raise TransferError('total upload deadline exceeded')
                 try:
-                    transport.put(Path(temporary) / c['name'], 'chunks/' + c['name'] + '.part', cancel, deadline, chunk_timeout)
-                    rpc(dict(common, op='verify', name=c['name']))
+                    attempt_deadline = min(deadline, time.monotonic() + chunk_timeout)
+                    transport.put(Path(temporary) / c['name'], 'chunks/' + c['name'] + '.part', cancel, attempt_deadline, chunk_timeout)
+                    rpc(dict(common, op='verify', name=c['name']), attempt_deadline)
                     return c['name']
                 except (TransferError, subprocess.SubprocessError, OSError):
                     if attempt + 1 == attempts or cancel.wait(min(retry_delay * 2 ** attempt, max(0, deadline - time.monotonic()))):
@@ -294,7 +296,7 @@ def transfer(directory, transport, *, chunk_size=4 * 1024 * 1024, workers=4, att
                 now = time.monotonic()
                 if now - last_progress >= progress_interval:
                     try:
-                        current = rpc(dict(common, op='status'))['bytes']
+                        current = rpc(dict(common, op='status'), time.monotonic() + 5)['bytes']
                         rate = max(0, current - last_bytes) / max(.001, now - last_progress)
                         eta = round((common['size'] - current) / rate) if rate > 0 else None
                         report({'phase': 'uploading', 'bytes': current, 'total': common['size'],

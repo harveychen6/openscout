@@ -21,7 +21,7 @@ CI 完成类型、单元、浏览器、容器和部署集成测试后，将测�
 
 ### 慢速线路上的产物上传
 
-上传使用 `scripts/upload_release.py`：默认将镜像拆为 4 MiB 块，用 4 个 SFTP 连接并行传输（最多允许 8 个），每块校验后保留。每 15 秒输出 JSON 进度，包括 bytes、total、bytes_per_second 与 eta_seconds；未知速率时 ETA 为 null。单块每次最多 600 秒、最多 3 次尝试，总传输期限 3600 秒，部署 job 上限 90 分钟，为后续安装和恢复留出时间。不是无限重试。
+上传使用 `scripts/upload_release.py`：默认将镜像拆为 4 MiB 块，用 4 个 SFTP 连接并行传输（最多允许 8 个），每块校验后保留。约每 15 秒输出 JSON 进度，包括 bytes、total、bytes_per_second 与 eta_seconds；未知速率时 ETA 为 null。进度查询最多等待 5 秒，查询失败输出 progress_unavailable，不阻塞至总期限。单块每次上传与校验合计最多 600 秒、最多 3 次尝试，总传输期限 3600 秒（包括本地校验、拆分及远端准备和重组），部署 job 上限 90 分钟，为后续安装和恢复留出时间。不是无限重试。
 
 新暂存路径为 `/tmp/openscout-release-<完整提交>-<artifact ID>`。重试同一 artifact ID 会复用已校验块；重新运行全部测试会生成新 artifact ID，不会复用另一份发布内容。旧工作流随机目录中的未完成单文件上传不会自动迁移。上传结束前不调用安装脚本；重组后核对完整归档和配置校验和，再进入原有备份与切换流程。主机校验、部署文件锁与应用回滚机制保持有效。
 
