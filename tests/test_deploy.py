@@ -288,6 +288,14 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self.runtime.running)
         self.assertFalse(self.runtime.timer)
 
+    def test_closed_ssh_output_does_not_prevent_durable_deployment_or_recovery(self):
+        with patch('builtins.print', side_effect=BrokenPipeError):
+            self.assertEqual(self.make().run(), 0)
+        self.assertEqual(self.runtime.image, NEW)
+        self.assertTrue(self.runtime.timer)
+        state = json.loads((self.app / '.deployment' / 'active.json').read_text())
+        self.assertEqual(state['phase'], 'succeeded')
+
 
 if __name__ == '__main__':
     unittest.main()

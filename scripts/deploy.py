@@ -141,7 +141,11 @@ class Deployer:
         self.state = {}
 
     def log(self, event, **fields):
-        print(json.dumps({'event': event, 'commit': self.expected, **fields}, ensure_ascii=True), flush=True)
+        try:
+            print(json.dumps({'event': event, 'commit': self.expected, **fields}, ensure_ascii=True), flush=True)
+        except BrokenPipeError:
+            # The durable journal must remain usable after an SSH output disconnect.
+            pass
 
     def phase(self, phase, **fields):
         self.state.update(fields)
@@ -409,6 +413,7 @@ def main():
         raise DeployError('deployment interrupted by signal')
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     instance = Deployer(args.app_dir, args.release_dir, args.expected_commit, args.project, args.timer,
         health_timeout=args.health_timeout, drain_timeout=args.drain_timeout)
     try:
