@@ -59,7 +59,9 @@ test('DDL failure rolls back all new tables/indexes; a verified backup remains a
   } finally { f.cleanup(); }
 });
 
-test('offline preparation backs up reports and manifests before changing modes; backups stay unchanged after migration', () => {
+test('offline preparation backs up reports and manifests before changing modes; backups stay unchanged after migration', {
+  skip: process.platform === 'win32' ? 'POSIX UID/GID and mode handoff is verified on Linux CI' : false,
+}, () => {
   const f = oldDatabase(), backups = mkdtempSync(join(tmpdir(), 'openscout-archive-'));
   try {
     writeFileSync(join(f.dir, 'report-old.md'), 'original report');
@@ -77,19 +79,28 @@ test('offline preparation backs up reports and manifests before changing modes; 
   } finally { f.cleanup(); rmSync(backups, { recursive: true, force: true }); }
 });
 
-test('corrupt source, nested backups and symlinks fail without handing off permissions', () => {
+test('corrupt source and nested backups fail without changing source data or permissions', () => {
   const f = oldDatabase(), backups = mkdtempSync(join(tmpdir(), 'openscout-archive-'));
   try {
     assert.throws(() => prepareUpgrade(f.dir, join(f.dir, 'backups')), /备份目录/);
-    const link = join(f.dir, 'outside'); symlinkSync('/tmp', link);
-    assert.throws(() => prepareUpgrade(f.dir, backups), /符号链接/);
-    rmSync(link);
     writeFileSync(join(f.dir, 'openscout.db'), 'not a database'); chmodSync(join(f.dir, 'openscout.db'), 0o644);
+    const originalMode = statSync(join(f.dir, 'openscout.db')).mode & 0o777;
     assert.throws(() => prepareUpgrade(f.dir, backups));
-    assert.equal(statSync(join(f.dir, 'openscout.db')).mode & 0o777, 0o644);
+    assert.equal(statSync(join(f.dir, 'openscout.db')).mode & 0o777, originalMode);
     assert.equal(readFileSync(join(f.dir, 'openscout.db'), 'utf8'), 'not a database');
     const incomplete = readdirSync(backups);
     assert.equal(incomplete.length, 1);
     assert.ok(!existsSync(join(backups, incomplete[0], 'manifest.json')));
+  } finally { f.cleanup(); rmSync(backups, { recursive: true, force: true }); }
+});
+
+test('offline preparation rejects directory links before creating a backup or changing source data', () => {
+  const f = oldDatabase(), backups = mkdtempSync(join(tmpdir(), 'openscout-archive-'));
+  try {
+    const original = readFileSync(join(f.dir, 'openscout.db'));
+    symlinkSync(backups, join(f.dir, 'outside'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => prepareUpgrade(f.dir, backups), /符号链接/);
+    assert.deepEqual(readFileSync(join(f.dir, 'openscout.db')), original);
+    assert.deepEqual(readdirSync(backups), []);
   } finally { f.cleanup(); rmSync(backups, { recursive: true, force: true }); }
 });

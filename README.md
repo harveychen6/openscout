@@ -114,6 +114,27 @@ ssh -N -L 127.0.0.1:3000:127.0.0.1:3000 user@server
 
 ## 原生开发与测试
 
+### 本地页面开发（Windows）
+
+在项目目录运行 `npm run dev`，或使用 PowerShell：
+
+```powershell
+.\scripts\dev.ps1
+```
+
+启动器优先使用项目 `.local-runtime/node.exe`，否则使用系统 Node，要求版本至少为 22.22.2；首次使用需先按下文安装依赖。默认打开地址为 `http://127.0.0.1:13000`，无需 SSH 隧道或服务器部署。首次自动生成随机本地登录密码，保存在 `.local-runtime/development-password.txt`；不要上传或分享该文件。
+
+本地设置在 `.env.development.local`，数据库在 `data/development/openscout.db`，均已被 Git 忽略。开发启动器不使用生产 `.env`，外部 API 设置只从本地配置读取；不会自动扫描，初始页面没有生产数据。需要真实采集时显式配置本地 GitHub token 并手动扫描；AI 默认关闭。修改本地配置后需重新运行启动命令。
+
+保存已加载源码后服务自动重启，刷新浏览器查看效果；此功能不自动刷新浏览器。按 Ctrl+C 停止。页面和逻辑验证通过后再推送开发分支；合并 main 后进入自动部署流程。本地 Windows 不替代 Linux CI 的容器、权限和部署验证。
+
+### 长期分支约定
+
+- `develop`：长期开发分支，日常本地修改、预览和验证后推送，CI 通过后等待发布；不会自动部署生产。
+- `main`：长期发布分支，通过 `develop → main` 的 PR 发布，合并后运行 main CI 并按既有开关自动部署。未经用户授权不合并或直接推送 main。
+- 大功能或并行任务可从 develop 建临时分支，通过 PR 合回 develop；只清理已合并临时分支，保留 develop/main。
+- develop→main 发布使用普通 merge，保留共同历史；发布后将 main 同步回 develop。紧急修复从 main 建分支，发布后也同步回 develop。不强推或重写长期分支历史。
+
 使用 Node **22.22.2 或更新版本**，以及 Python 3、make、g++（SQLite 原生模块没有可用预编译包时使用）。使用锁文件安装：
 
 ```bash

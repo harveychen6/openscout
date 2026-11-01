@@ -1,5 +1,9 @@
 .git
 node_modules
+.local-runtime
+docs/local
+docs/handbook
+AGENTS.md
 .env
 .env.*
 !.env.example

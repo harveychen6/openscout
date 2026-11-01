@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "node scripts/dev.mjs",
     "scan": "tsx src/index.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "start": "tsx src/server.ts",
