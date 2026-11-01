@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Auth } from './auth.js';
 import { type Db, recoverStaleScans } from './db.js';
 import type { GrowthWindow } from './growth.js';
+import { parseRadarFilters, RadarFilterError } from './radar-filters.js';
 import { ScanBusyError, startScan, type ScanOptions } from './scanner.js';
 import { layout, loginPage, projectPage, radarPage, runsPage, statusLabels, stylesheet, topicsPage } from './views.js';
 
@@ -124,7 +125,7 @@ export function createDashboard(options: WebOptions) {
         if (day !== undefined && !validDay(day)) throw new HttpError(400, '日期格式无效');
         const window = url.searchParams.get('window') ?? '1';
         if (url.searchParams.getAll('window').length > 1 || !['1', '7', '30'].includes(window)) throw new HttpError(400, '增长窗口仅支持 1、7、30 日');
-        return send(200, radarPage(db, session, day, Number(window) as GrowthWindow));
+        return send(200, radarPage(db, session, day, Number(window) as GrowthWindow, parseRadarFilters(url.searchParams)));
       }
       if (url.pathname === '/topics') {
         const filter = url.searchParams.get('status') || '';
@@ -150,8 +151,8 @@ export function createDashboard(options: WebOptions) {
       }
       throw new HttpError(404, '页面不存在');
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : error instanceof URIError ? 400 : 500;
-      const message = error instanceof HttpError ? error.message : status === 400 ? '无效请求地址' : '内部错误，请检查服务配置与数据目录权限';
+      const status = error instanceof HttpError ? error.status : error instanceof URIError || error instanceof RadarFilterError ? 400 : 500;
+      const message = error instanceof HttpError || error instanceof RadarFilterError ? error.message : status === 400 ? '无效请求地址' : '内部错误，请检查服务配置与数据目录权限';
       if (status === 500) console.error('Dashboard 请求处理失败');
       if (!res.headersSent && !res.destroyed) send(status, layout(String(status), `<p>${message}</p><a href="/">返回雷达</a>`));
     }

@@ -8,6 +8,42 @@ import { fixture, json, repository } from './helpers.js';
 
 const password = 'test-only-long-password';
 const hash = passwordHash(password);
+
+test('radar combines daily thresholds, separates pending history and validates query parameters', async () => {
+  const f = await setup();
+  try {
+    const day = shanghaiDay();
+    for (const [name, baseline, current] of [
+      ['small/tool', 10, 30], ['large/tool', 10000, 10030], ['equal/tool', 100, 120],
+      ['zero/tool', 0, 30], ['new/tool', null, 50], ['down/tool', 100, 90],
+    ] as const) {
+      f.db.prepare('INSERT INTO repositories VALUES(?,?,?,?,?,?,?)').run(name, 'candidate', 'https://github.com/' + name, 'TS', current, day, day);
+      if (baseline !== null) f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(name, previousDay(day), baseline);
+      f.db.prepare('INSERT INTO snapshots VALUES(?,?,?)').run(name, day, current);
+    }
+    await f.login();
+    const response = await f.get('/?window=7&min_delta=20&min_rate=20');
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    const matched = html.match(/<section id="radar-matches">([\s\S]*?)<\/section>/)![1];
+    const pending = html.match(/<details id="radar-pending">([\s\S]*?)<\/details>/)![1];
+    for (const name of ['small/tool', 'equal/tool']) assert.ok(matched.includes('/projects/' + name));
+    for (const name of ['large/tool', 'zero/tool', 'new/tool', 'down/tool']) assert.ok(!matched.includes('/projects/' + name));
+    for (const name of ['zero/tool', 'new/tool']) assert.ok(pending.includes('/projects/' + name));
+    assert.match(html, /符合条件：2.*待观察：2.*未达到条件：2/);
+    assert.match(html, /name="min_delta"[^>]*value="20"/);
+    assert.match(html, /name="min_rate"[^>]*value="20"/);
+    assert.match(html, /window=7">清除筛选/);
+    const empty = await (await f.get('/?min_delta=99999')).text();
+    assert.match(empty, /暂无符合筛选条件的候选/);
+    assert.doesNotMatch(empty, /此日期暂无候选/);
+    const all = await (await f.get('/?window=7')).text();
+    for (const name of ['small/tool', 'large/tool', 'equal/tool', 'zero/tool', 'new/tool', 'down/tool']) assert.ok(all.includes('/projects/' + name));
+    for (const query of ['min_delta=-1', 'min_rate=NaN', 'min_delta=1&min_delta=2']) {
+      assert.equal((await f.get('/?' + query)).status, 400);
+    }
+  } finally { await f.cleanup(); }
+});
 function rawRequest(url: string, options: { headers: Record<string, string>; method?: string; body?: string }) {
   return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders }>((resolve, reject) => {
     const req = request(url, { method: options.method || 'GET', headers: options.headers }, res => {
